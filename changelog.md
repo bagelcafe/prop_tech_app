@@ -4,6 +4,48 @@
 
 형식: `## YYYY-MM-DD` 아래에 Added / Changed / Fixed / Docs 로 구분.
 
+## 2026-11-25
+
+### Data (나무·토스 체결내역 → 매매이력 1,350건 적재)
+- 보유 중인 나무 18종목 1,301건(2023-01~, NH 종합거래내역)·토스 7종목 49건(토스 거래내역 BUY/SELL, 미결제·취소 제외)을 `trades`에 적재. `account_name`=증권사명, `order_no`=`namu:`/`toss:` 고유키(중복 방지), 기존 수동 입력과 일치 건 없음. 관심종목 대시보드 계산에도 포함(B안). 적재 전 백업 `data/trades.db.bak_20261125_201944`(trades 79행). 되돌림: `order_no LIKE 'namu:%' OR 'toss:%'` 행 삭제. 상세 `NAMU_OPENAPI_DESIGN.md` §9.
+
+### Fixed (나무 토큰 폐기 시 동기화 영구 실패)
+- `namu_service.py` `call_namu`: NH는 토큰 재발급 시 기존 토큰을 폐기하고 무효 토큰에 401이 아닌 **HTTP 400 + `IGW40043`**을 반환 → 기존엔 재발급 없이 재시작 전까지 실패. 이제 401 또는 400+`IGW40043`이면 1회 재발급 후 재시도. 테스트 2건 추가(`test_namu_service.py`, 16건).
+- NH 토큰 폐기 특성·종합거래내역 API를 `NAMU_OPENAPI_DESIGN.md` §2에 기록.
+
+### Fixed (배포 후 이전 화면이 보이는 브라우저 캐시 문제)
+- `main.py` `_serve_spa()`: SPA `index.html` 응답에 `Cache-Control: no-cache` 추가. 헤더가 없어 브라우저가 이전 `index.html`(이전 번들)을 휴리스틱 캐시해 신규 화면(보유종목 리스트)이 보이지 않을 수 있었음. 해시 파일명 번들(`/assets/*`)은 기존대로 캐시.
+
+### Added (토스 국내 보유종목 DB 저장 + 보유종목 리스트 DB 우선/현재가 지연 로딩)
+- `holdings_sync.py` 신규: 나무·토스 공용 mirror 동기화(`merge_positions`, `apply_holdings`, `sync_to_db`, `record_error`, `get_sync_state`). `namu_service.py`는 이 모듈을 사용하도록 정리(동작 동일).
+- `toss_service.py`: `GET /api/toss/holdings` 성공 시마다 KRW 종목을 `holdings`(broker=`toss`)에 mirror 저장(`save_domestic_holdings`, 계좌 0건·형식 오류 시 DB 미변경, 저장 실패는 조회 응답에 영향 없음). `POST /api/toss/sync`(60초 쓰로틀), `GET /api/toss/status` 추가.
+- `kiwoom_fastapi/main.py`: `POST /api/prices`(최대 10종목, 키움 현재가 5분 캐시, 캐시 미스만 0.3초 간격) 추가.
+- `BrokerHoldingsList.tsx` 재작성: ① DB 목록 즉시 표시(평균단가·매입금액) → ② 나무·토스 동기화 백그라운드, 변경 시 재조회 → ③ 현재가 5종목씩 점진 표시(스켈레톤, 합계에 "시세 반영 n/m"). 평가금액은 나무·토스 모두 키움 현재가 기준. `api/index.ts`에 `syncTossHoldings`, `fetchPrices` 추가, `fetchHoldings` no-store.
+- 테스트: `test_toss_service.py`에 DB 저장·안전장치·쓰로틀 4건 추가(임시 DB 사용), `test_namu_service.py`는 `holdings_sync.DB_PATH` 패치. `AGENTS.md` mock 테스트 명령에 `test_namu_service` 추가.
+- 데이터: 작업 전 운영 DB 백업 `data/trades.db.bak_20261125_194508`(mirae 6, namuh 19, toss 1행). 배포 후 첫 토스 조회 시 수동 토스 행(SK하이닉스 1건)은 실계좌 값으로 교체됨.
+
+### Docs (보유종목 리스트: DB 우선 표시 + 현재가 지연 로딩 설계)
+- `WATCHLIST_DESIGN.md` "개선 설계" 절 추가: DB(`holdings`) 목록 즉시 표시 → 나무·토스 동기화 백그라운드 → 키움 현재가를 5종목씩 점진 표시. 신규 `POST /kiwoom/api/prices`, 토스 KRW 종목 `holdings`(toss) mirror 동기화(`POST /api/toss/sync`) 설계, mirror 로직 공통화.
+
+### Added (종목 조회: 나무·토스 국내 보유종목 리스트 + 차트 평균단가선)
+- `frontend/src/components/BrokerHoldingsList.tsx` 신규: 키움주식 → 종목 조회의 관심종목 대시보드 아래에 나무(동기화 후 DB·키움 현재가)·토스(실계좌 KRW) 보유종목 리스트(증권사 필터, 합계 행). 행 선택 시 기존 흐름으로 종목 정보·일봉 차트·매매이력 표시.
+- `KiwoomChart.tsx`: `avgLines` prop 추가 — 보유 종목의 증권사별 평균단가를 점선(`ReferenceLine`)으로 표시, 차트 범위 밖이면 숨기고 범례에 표기. B/S 마커는 기존 매매이력 그대로.
+- `KiwoomPage.tsx`: 보유종목 리스트 배치, 현재 조회 종목의 평균단가선 계산.
+- `WATCHLIST_DESIGN.md`에 "증권사 보유종목 리스트" 절 추가.
+
+### Added (나무증권 계좌 잔고 → holdings 자동 동기화)
+- `namu_service.py` 신규: NH Open API로 `.env` `NAMU_Account_ID` 계좌의 국내주식 잔고를 조회해 `holdings`(broker=`namuh`)를 mirror 동기화(API 값으로 갱신·신규 추가·없는 종목 삭제). `POST /api/namu/sync`, `GET /api/namu/status`. 토큰 24h 메모리 캐시·401 1회 재발급, 호출 간격 1.1s·429 백오프, `rsp_cd` 정상코드(`00000`/`00218`/`00166`) 외 실패 처리, 연속조회 전부 수신 후에만 반영, 현금/융자 행 합산·가중평균 단가, 수량 0 제외, `Q580039`→`580039` 코드 정규화, 0건+평가금≠0이면 삭제 거부, 60초 쓰로틀, 결과/오류를 `broker_sync_state` 테이블에 기록. 계좌번호는 응답·로그에 노출하지 않음.
+- `main.py`: `namu_router` 등록. `kiwoom_fastapi/main.py` `record_daily_snapshot()`: 스냅샷 전에 나무 동기화 시도(실패 시 기존 DB 내역 사용).
+- 프론트: `api/index.ts` `syncNamuHoldings`(중복 요청 병합)·`NamuSyncError`. `AssetsPage`는 진입/새로고침 시 동기화 완료 후 요약 1회 조회. `HoldingsTable`은 나무 동기화 상태(시각·종목수·예수금·추가/갱신/삭제) 표시, 나무 행 수정/삭제 숨김("계좌 연동"). `HoldingEditDialog`는 API 사용 시 나무 선택지 제외. API 미설정(503)이면 수동 편집 유지. 평가금액은 기존대로 키움 현재가 기준.
+- `test_namu_service.py` 신규(14건, mock). 실 API로 DB 복사본에 동기화해 검증(19종목: 변경 6, 삭제 2 — LS ELECTRIC·유일로보틱스).
+
+### Data (동기화 전 DB 백업)
+- `data/trades.db.bak_20261125_191501`(컨테이너 운영 DB, namuh 21행), `trades.db.bak_20261125_191501`(로컬) — SQLite backup API로 생성, integrity ok. 복원: 백업 파일을 `trades.db`로 복사.
+
+### Docs (나무증권 Open API 연동 설계)
+- `NAMU_OPENAPI_DESIGN.md` 신규: NH투자증권 Open API(토큰 `/oauth2/token`, 잔고 `/krstock/inquiry/v1/balance`)로 `.env`의 `NAMU_Account_ID` 계좌만 조회하고, 자산 조회 → 국내종목 진입 시 `holdings`(broker=`namuh`)를 API 결과로 동기화(mirror)하는 설계. 토큰 24h 캐시·호출 간격 1.1s·429 백오프, HTTP 200 + `rsp_cd` 오류 처리, 연속조회 전체 수신 후에만 반영(부분 삭제 방지), 현금/융자 행 합산·가중평균 단가, 60초 쓰로틀, `broker_sync_state` 테이블, 스냅샷 전 동기화, 나무 행 수동 편집 비활성 포함. 2026-11-25 실호출로 토큰·계좌목록·잔고 조회 확인.
+- `ASSET_DASHBOARD_DESIGN.md` §2.2, `AGENTS.md` 설계 문서 목록에 링크 추가.
+
 ## 2026-11-11
 
 ### Docs (AGENTS.md 추가, changelog 자동 기록 규칙 명시)

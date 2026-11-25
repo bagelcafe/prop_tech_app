@@ -1,5 +1,7 @@
 import json
+import logging
 import os
+import re
 import threading
 import time
 from decimal import Decimal, InvalidOperation
@@ -7,7 +9,11 @@ from decimal import Decimal, InvalidOperation
 import requests
 from fastapi import APIRouter, HTTPException, Path, Query, Response
 
+import holdings_sync
+from holdings_sync import merge_positions, record_error, sync_to_db, to_decimal
 
+
+logger = logging.getLogger("toss")
 router = APIRouter(prefix="/api/toss", tags=["toss"])
 BASE_URL = "https://openapi.tossinvest.com"
 _token_lock = threading.Lock()
@@ -94,6 +100,16 @@ def get_market_data(path, symbol):
 @router.get("/holdings")
 def get_holdings(response: Response):
     response.headers["Cache-Control"] = "no-store"
+    result = fetch_holdings()
+    # 실계좌 조회에 성공하면 국내(KRW) 종목을 holdings(toss)에 저장한다. 저장 실패는 조회 응답에 영향 없음
+    try:
+        save_domestic_holdings(result["accounts"])
+    except HTTPException as error:
+        logger.warning("토스 국내 보유종목 DB 저장 생략: %s", error.detail)
+    return result
+
+
+def fetch_holdings():
     accounts = get_toss_data("/api/v1/accounts")
     if not isinstance(accounts, list):
         raise HTTPException(status_code=502, detail="토스 계좌 응답 형식이 올바르지 않습니다.")
@@ -135,6 +151,63 @@ def get_holdings(response: Response):
         raise HTTPException(status_code=502, detail="토스 보유자산 금액이 올바르지 않습니다.") from None
     return {"accounts": holdings, "exchange_rate": str(rate) if rate else None,
             "total_buy_krw": str(buy), "total_eval_krw": str(value)}
+
+
+BROKER = "toss"
+CODE_RE = re.compile(r"^[A-Z0-9]{6}$")
+SYNC_THROTTLE = 60        # 마지막 성공 후 이 시간(초) 내 /sync 재요청은 직전 결과 반환
+_sync_lock = threading.Lock()
+_last_sync = None
+_last_sync_at = 0.0
+
+
+def save_domestic_holdings(accounts):
+    """토스 계좌의 KRW 종목만 holdings(toss)에 mirror 동기화한다(갱신·추가·삭제). 형식 오류 시 DB 미변경 + 502."""
+    global _last_sync, _last_sync_at
+    try:
+        if not accounts:
+            raise HTTPException(status_code=502, detail="토스 계좌가 조회되지 않아 동기화를 중단했습니다.")
+        positions, buy, value = [], Decimal(0), Decimal(0)
+        try:
+            for account in accounts:
+                for item in account["items"]:
+                    if item.get("currency") != "KRW":
+                        continue
+                    code, name = str(item.get("symbol", "")).strip(), str(item.get("name", "")).strip()
+                    cost = to_decimal(item["marketValue"]["purchaseAmount"])
+                    amount = to_decimal(item["marketValue"]["amount"])
+                    if not CODE_RE.match(code) or not name:
+                        raise ValueError("Invalid item")
+                    positions.append((code, name, to_decimal(item.get("quantity")), cost))
+                    buy += cost
+                    value += amount
+            items = merge_positions(positions)
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=502, detail="토스 국내 보유종목 형식이 올바르지 않아 저장하지 않았습니다.") from None
+        totals = {"cash_amount": 0, "eval_amount": int(value), "buy_amount": int(buy)}
+        with _sync_lock:
+            result = sync_to_db(BROKER, items, totals, allow_empty=True)
+            _last_sync, _last_sync_at = result, time.monotonic()
+        return dict(result)
+    except HTTPException as error:
+        record_error(BROKER, str(error.detail))
+        raise
+
+
+@router.post("/sync")
+def post_sync(response: Response):
+    """토스 실계좌 조회 → holdings(toss) 동기화. 60초 내 재요청은 직전 결과(cached)를 반환."""
+    response.headers["Cache-Control"] = "no-store"
+    with _sync_lock:
+        if _last_sync and time.monotonic() - _last_sync_at < SYNC_THROTTLE:
+            return dict(_last_sync, cached=True)
+    return save_domestic_holdings(fetch_holdings()["accounts"])
+
+
+@router.get("/status")
+def get_sync_status(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"state": holdings_sync.get_sync_state(BROKER)}
 
 
 @router.get("/stocks/{symbol}")

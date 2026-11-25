@@ -57,6 +57,16 @@ OAuth2 **client_credentials** 방식.
 - 필드 누락·음수·NaN 등 비정상 응답은 요약 전체를 `502`로 거부 (부분 합산 금지).
 - 보유 계좌가 없으면 빈 `accounts`와 0 합계 반환.
 
+### 3.1.1. 국내 보유종목 DB 저장 (`holdings`, broker=`toss`)
+
+`GET /api/toss/holdings`가 성공하면(자산 조회 화면, 스냅샷, 히스토리 재구성 등 모든 호출) **KRW 종목만** `holdings`(toss)에 mirror 저장한다(갱신·추가·삭제). 공통 로직은 `holdings_sync.py`.
+
+- 복수 계좌는 종목코드 기준 합산, 평균단가 = Σ`marketValue.purchaseAmount` / Σ`quantity`.
+- 계좌 0건 → 저장 중단(전량 삭제 방지). 수량 비정수·코드(`^[A-Z0-9]{6}$`)·금액 오류 → DB 미변경.
+- 저장 실패는 조회 응답에 영향 없음(경고 로그, `broker_sync_state.last_error`).
+- `POST /api/toss/sync`: 실계좌 조회 + 저장(60초 쓰로틀, `cached`), `GET /api/toss/status`: `broker_sync_state`(toss).
+- USD 종목은 저장하지 않는다(`holdings.quantity` 정수, 해외종목 화면은 실시간 조회 유지).
+
 ### 3.2. `GET /api/toss/stocks/{symbol}` — 종목 정보 + 시세
 
 - `symbol`: 1~30자, `^[A-Za-z0-9.\-]+$` 검증 (경로 주입 방지).

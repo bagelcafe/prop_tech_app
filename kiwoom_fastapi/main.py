@@ -8,6 +8,7 @@ import uvicorn
 import os
 import logging
 import json
+import re
 import sqlite3
 import asyncio
 import time
@@ -188,6 +189,9 @@ class HoldingInput(BaseModel):
 class HoldingUpdateInput(BaseModel):
     quantity:      int
     avg_buy_price: float
+
+class PriceQueryInput(BaseModel):
+    codes: list[str]               # 1~10개, 6자리 종목코드
 
 # 런타임에 보관할 토큰 상태
 _token_store: dict = {
@@ -868,6 +872,28 @@ async def _fetch_current_price(client: httpx.AsyncClient, code: str) -> int:
         return 0
 
 
+PRICE_QUERY_MAX = 10
+PRICE_CODE_RE = re.compile(r"^[A-Z0-9]{6}$")
+
+
+@app.post("/api/prices")
+async def get_prices(payload: PriceQueryInput):
+    """종목 현재가 일괄 조회 (키움 ka10001, 5분 캐시). 보유종목 리스트의 현재가 지연 로딩용. 실패 종목은 null."""
+    codes = list(dict.fromkeys(c.strip().upper() for c in payload.codes))
+    if not codes or len(codes) > PRICE_QUERY_MAX or not all(PRICE_CODE_RE.match(c) for c in codes):
+        raise HTTPException(status_code=400, detail=f"종목코드는 6자리로 1~{PRICE_QUERY_MAX}개까지 조회할 수 있습니다.")
+    prices: dict = {}
+    async with httpx.AsyncClient(timeout=15) as client:
+        for code in codes:
+            cached = _price_cache.get(code)
+            hit = cached and (time.time() - cached[1]) < PRICE_CACHE_TTL
+            price = await _fetch_current_price(client, code)
+            prices[code] = price or None
+            if not hit:
+                await asyncio.sleep(0.3)  # Rate Limit 대응 (캐시 미스만)
+    return {"prices": prices}
+
+
 # ── 보유 종목 CRUD ─────────────────────────────────────────────────────
 
 @app.get("/api/holdings")
@@ -1056,6 +1082,13 @@ async def get_assets_trend(days: int = 30):
 
 async def record_daily_snapshot():
     """holdings 전 종목 현재가 조회 → 증권사별 평가/매수금액 계산 → asset_snapshots upsert"""
+    # 나무증권은 API 잔고로 holdings(namuh)를 먼저 동기화하고, 실패 시 기존 DB 내역 사용
+    try:
+        from namu_service import sync_holdings as sync_namu_holdings
+        await asyncio.to_thread(sync_namu_holdings)
+    except Exception as e:
+        logger.warning(f"스냅샷: 나무증권 동기화 실패, 기존 DB 내역 사용: {e}")
+
     with get_db() as conn:
         rows = conn.execute("SELECT * FROM holdings").fetchall()
 

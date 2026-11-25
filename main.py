@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 # Kiwoom App Integration
 from kiwoom_fastapi.main import app as kiwoom_app
 from toss_service import router as toss_router
+from namu_service import router as namu_router
 from toss_realtime import router as toss_realtime_router
 from bot_router import router as bot_router
 import trailing_bot
@@ -78,6 +79,7 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(toss_router)
+app.include_router(namu_router)
 app.include_router(toss_realtime_router)
 app.include_router(bot_router)
 
@@ -253,7 +255,8 @@ def get_stats(
 def _serve_spa():
     react_index = os.path.join(_react_dist, "index.html")
     if os.path.isfile(react_index):
-        return FileResponse(react_index)
+        # 배포 후 브라우저가 이전 index.html(이전 번들 해시)을 쓰지 않도록 매번 재검증
+        return FileResponse(react_index, headers={"Cache-Control": "no-cache"})
     return HTMLResponse(
         content="<h2>React build not found.</h2><p>Run <code>cd frontend && npm run build</code></p>",
         status_code=503,

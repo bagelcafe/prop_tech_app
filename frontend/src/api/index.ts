@@ -107,6 +107,70 @@ export function fetchTossHoldings(): Promise<TossHoldingsData> {
   return pendingTossHoldings
 }
 
+// ── Namu(NH) APIs ────────────────────────────────────────────────────────────
+export interface NamuSyncResult {
+  synced_at: string
+  cached: boolean
+  item_count: number
+  added: number
+  updated: number
+  removed: number
+  cash_amount: number
+  eval_amount: number
+  buy_amount: number
+}
+
+export class NamuSyncError extends Error {
+  constructor(message: string, public status: number) {
+    super(message)
+  }
+}
+
+let pendingNamuSync: Promise<NamuSyncResult> | null = null
+
+// 나무증권 지정 계좌 잔고를 서버 holdings(namuh)에 동기화 (진행 중 요청은 공유)
+export function syncNamuHoldings(): Promise<NamuSyncResult> {
+  if (!pendingNamuSync) {
+    pendingNamuSync = (async () => {
+      const res = await fetch('/api/namu/sync', { method: 'POST', cache: 'no-store' })
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({}))
+        throw new NamuSyncError(typeof error.detail === 'string' ? error.detail : `나무증권 동기화 실패 (HTTP ${res.status})`, res.status)
+      }
+      return res.json() as Promise<NamuSyncResult>
+    })().finally(() => { pendingNamuSync = null })
+  }
+  return pendingNamuSync
+}
+
+// 토스 실계좌 국내(KRW) 종목을 서버 holdings(toss)에 동기화 (서버 60초 쓰로틀, 진행 중 요청은 공유)
+let pendingTossSync: Promise<NamuSyncResult> | null = null
+
+export function syncTossHoldings(): Promise<NamuSyncResult> {
+  if (!pendingTossSync) {
+    pendingTossSync = (async () => {
+      const res = await fetch('/api/toss/sync', { method: 'POST', cache: 'no-store' })
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({}))
+        throw new Error(typeof error.detail === 'string' ? error.detail : `토스 동기화 실패 (HTTP ${res.status})`)
+      }
+      return res.json() as Promise<NamuSyncResult>
+    })().finally(() => { pendingTossSync = null })
+  }
+  return pendingTossSync
+}
+
+// 키움 현재가 일괄 조회 (최대 10종목, 서버 5분 캐시). 조회 실패 종목은 null
+export async function fetchPrices(codes: string[]): Promise<Record<string, number | null>> {
+  const res = await fetch('/kiwoom/api/prices', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ codes }),
+  })
+  if (!res.ok) throw new Error(`현재가 조회 실패 (HTTP ${res.status})`)
+  return (await res.json()).prices
+}
+
 // ── Kiwoom APIs ──────────────────────────────────────────────────────────────
 
 export async function searchStocks(query: string): Promise<StockSearchResult[]> {
@@ -225,7 +289,7 @@ export async function fetchWatchlistSummary(): Promise<{ items: WatchlistItem[] 
 
 export async function fetchHoldings(broker?: string): Promise<{ items: Holding[] }> {
   const qs = broker ? `?broker=${encodeURIComponent(broker)}` : ''
-  const res = await fetch(`/kiwoom/api/holdings${qs}`)
+  const res = await fetch(`/kiwoom/api/holdings${qs}`, { cache: 'no-store' })
   if (!res.ok) throw new Error(`Holdings fetch failed: ${res.status}`)
   return res.json()
 }

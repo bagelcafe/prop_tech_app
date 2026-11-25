@@ -12,6 +12,7 @@ interface Props {
   onClose: () => void
   editTarget: Holding | null  // null이면 신규 추가
   onSaved: () => void
+  hideNamu?: boolean  // 나무증권은 API 동기화 대상이라 수동 추가 대상에서 제외
 }
 
 const BROKERS: { key: BrokerKey; label: string }[] = [
@@ -20,7 +21,7 @@ const BROKERS: { key: BrokerKey; label: string }[] = [
   { key: 'toss', label: '토스' },
 ]
 
-export default function HoldingEditDialog({ open, onClose, editTarget, onSaved }: Props) {
+export default function HoldingEditDialog({ open, onClose, editTarget, onSaved, hideNamu }: Props) {
   const isEdit = !!editTarget
 
   const [broker, setBroker] = useState<BrokerKey>('mirae')
@@ -110,7 +111,7 @@ export default function HoldingEditDialog({ open, onClose, editTarget, onSaved }
               disabled={isEdit}
               fullWidth
             >
-              {BROKERS.map((b) => (
+              {BROKERS.filter((b) => !hideNamu || b.key !== 'namuh').map((b) => (
                 <ToggleButton key={b.key} value={b.key}>{b.label}</ToggleButton>
               ))}
             </ToggleButtonGroup>
