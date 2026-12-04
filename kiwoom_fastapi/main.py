@@ -1088,6 +1088,12 @@ async def record_daily_snapshot():
         await asyncio.to_thread(sync_namu_holdings)
     except Exception as e:
         logger.warning(f"스냅샷: 나무증권 동기화 실패, 기존 DB 내역 사용: {e}")
+    # 증권사 체결내역 → 매매이력 증분 동기화 (실패해도 스냅샷은 계속)
+    try:
+        from trade_sync import sync_trades
+        await asyncio.to_thread(sync_trades)
+    except Exception as e:
+        logger.warning(f"스냅샷: 매매이력 동기화 실패: {e}")
 
     with get_db() as conn:
         rows = conn.execute("SELECT * FROM holdings").fetchall()

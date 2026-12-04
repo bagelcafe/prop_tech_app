@@ -223,3 +223,16 @@ export async function syncNamuHoldings(): Promise<NamuSyncResult>  // POST /api/
 - 행 형식: `account_name`=`나무증권`/`토스증권`, `order_no`=`namu:<hash>`/`toss:<hash>`(재적재 시 중복 방지 키), `memo`=`나무 API <적요>`/`토스 API`, `trade_date`=실거래일(토스는 `transactionTime` KST 날짜).
 - 관심종목 대시보드(`calculate_open_position`)에도 포함된다(사용자 결정 B안). 수동 입력(미래에셋 등)과 합산되며 2023년 이전 매수분은 없어 잔여주식이 실제와 다를 수 있다.
 - 되돌림: `DELETE FROM trades WHERE order_no LIKE 'namu:%' OR order_no LIKE 'toss:%'` 또는 백업 `data/trades.db.bak_20261125_201944` 복원.
+
+## 10. 매매내역 자동 증분 동기화 (`trade_sync.py`, 2026-11-27)
+
+§9의 1회 적재를 자동 동기화로 바꿨다. 키 규칙(`namu:`/`toss:` + hash)은 §9와 같아서, 기존 적재분과 중복되지 않는다.
+
+- API: `POST /api/broker-trades/sync`는 마지막 성공 후 5분 안에 다시 요청하면 직전 결과에 `cached: true`를 붙여 반환한다. `GET /api/broker-trades/status`는 증권사별 건수와 마지막 거래일을 반환한다.
+- 호출 시점: 종목 조회 화면 보유종목 리스트의 동기화 ④단계(보유 동기화 뒤), 그리고 일일 스냅샷 직전. 실패해도 스냅샷은 진행한다.
+- 증분 범위: 증권사별로 마지막 적재 거래일 7일 전부터 오늘까지 다시 조회한다(미결제 → 결제 전환 반영). 적재 이력이 없으면 30일 전부터. 나무는 365일 단위로 나눠 조회한다.
+- 중복 제외: `order_no`가 같거나, 수동 입력 행과 종목·일자·구분·수량·단가가 일치하면 건너뛴다.
+- 실패 격리: 증권사별로 따로 처리한다. 한쪽이 실패하면 응답의 해당 키에 `{error}`를 담는다. 둘 다 성공할 때만 쓰로틀 캐시를 갱신한다.
+- 응답: `{synced_at, cached, namu: {from,to,fetched,inserted,skipped} | {error}, toss: …}` (프론트 `BrokerTradesSyncResult`).
+- 관심종목 정리: 보유 동기화(`holdings_sync.sync_to_db`) 때 나무·토스 보유종목과 겹치는 `watchlist` 행을 같은 트랜잭션에서 삭제하고, 응답에 `watchlist_removed`를 담는다. 프론트는 이 값이나 신규 매매이력 건수가 0보다 크면 관심종목과 매매이력을 다시 불러온다.
+- 테스트: `test_trade_sync.py` (mock, 임시 DB).

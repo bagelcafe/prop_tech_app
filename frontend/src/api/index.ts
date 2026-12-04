@@ -115,6 +115,8 @@ export interface NamuSyncResult {
   added: number
   updated: number
   removed: number
+  // 보유종목과 겹쳐 관심종목에서 삭제된 건수 (구버전 서버 응답엔 없음)
+  watchlist_removed?: number
   cash_amount: number
   eval_amount: number
   buy_amount: number
@@ -158,6 +160,35 @@ export function syncTossHoldings(): Promise<NamuSyncResult> {
     })().finally(() => { pendingTossSync = null })
   }
   return pendingTossSync
+}
+
+// ── 증권사 체결내역 → 매매이력 동기화 ───────────────────────────────────────
+export type BrokerTradesSyncItem =
+  | { from: string; to: string; fetched: number; inserted: number; skipped: number }
+  | { error: string }
+
+export interface BrokerTradesSyncResult {
+  synced_at: string
+  cached: boolean
+  namu?: BrokerTradesSyncItem
+  toss?: BrokerTradesSyncItem
+}
+
+let pendingTradesSync: Promise<BrokerTradesSyncResult> | null = null
+
+// 나무·토스 체결내역을 매매이력(trades)에 증분 적재 (서버 5분 쓰로틀, 진행 중 요청은 공유)
+export function syncBrokerTrades(): Promise<BrokerTradesSyncResult> {
+  if (!pendingTradesSync) {
+    pendingTradesSync = (async () => {
+      const res = await fetch('/api/broker-trades/sync', { method: 'POST', cache: 'no-store' })
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({}))
+        throw new Error(typeof error.detail === 'string' ? error.detail : `매매이력 동기화 실패 (HTTP ${res.status})`)
+      }
+      return res.json() as Promise<BrokerTradesSyncResult>
+    })().finally(() => { pendingTradesSync = null })
+  }
+  return pendingTradesSync
 }
 
 // 키움 현재가 일괄 조회 (최대 10종목, 서버 5분 캐시). 조회 실패 종목은 null

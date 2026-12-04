@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from kiwoom_fastapi.main import app as kiwoom_app
 from toss_service import router as toss_router
 from namu_service import router as namu_router
+from trade_sync import router as trade_sync_router
 from toss_realtime import router as toss_realtime_router
 from bot_router import router as bot_router
 import trailing_bot
@@ -80,6 +81,7 @@ async def lifespan(application: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.include_router(toss_router)
 app.include_router(namu_router)
+app.include_router(trade_sync_router)
 app.include_router(toss_realtime_router)
 app.include_router(bot_router)
 

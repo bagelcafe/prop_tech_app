@@ -103,6 +103,20 @@ def apply_holdings(conn, broker, items, allow_empty):
     return len(codes - existing), len(codes & existing), len(removed)
 
 
+HELD_BROKERS = ("namuh", "toss")
+
+
+def remove_held_from_watchlist(conn):
+    """나무·토스 보유종목에 있는 종목은 관심종목에서 삭제한다(보유종목 리스트와 중복 표시 방지). 반환: 삭제 건수."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watchlist'").fetchone():
+        return 0
+    placeholders = ",".join("?" * len(HELD_BROKERS))
+    return conn.execute(
+        f"DELETE FROM watchlist WHERE stock_code IN (SELECT stock_code FROM holdings WHERE broker IN ({placeholders}))",
+        HELD_BROKERS,
+    ).rowcount
+
+
 def sync_to_db(broker, items, totals, allow_empty):
     """한 트랜잭션으로 holdings(broker) 반영 + broker_sync_state 성공 기록. 반환: 동기화 결과 dict."""
     synced_at = now_text()
@@ -110,6 +124,7 @@ def sync_to_db(broker, items, totals, allow_empty):
         with get_db() as conn:
             init_db(conn)
             added, updated, removed = apply_holdings(conn, broker, items, allow_empty)
+            watchlist_removed = remove_held_from_watchlist(conn)
             conn.execute(
                 """INSERT INTO broker_sync_state (broker, synced_at, item_count, cash_amount, eval_amount, buy_amount,
                                                   last_error, last_error_at)
@@ -123,8 +138,10 @@ def sync_to_db(broker, items, totals, allow_empty):
         logger.exception("보유종목 동기화 DB 반영 실패: %s", broker)
         raise HTTPException(status_code=500, detail="보유종목 동기화 DB 반영에 실패했습니다.") from None
     logger.info("보유종목 동기화 완료(%s): %d종목 (추가 %d, 갱신 %d, 삭제 %d)", broker, len(items), added, updated, removed)
+    if watchlist_removed:
+        logger.info("보유종목과 겹치는 관심종목 %d건 삭제", watchlist_removed)
     return {"synced_at": synced_at, "cached": False, "item_count": len(items),
-            "added": added, "updated": updated, "removed": removed, **totals}
+            "added": added, "updated": updated, "removed": removed, "watchlist_removed": watchlist_removed, **totals}
 
 
 def record_error(broker, message):

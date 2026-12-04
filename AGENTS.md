@@ -38,7 +38,7 @@
 - 프론트 빌드(타입체크 포함): `cd frontend && npm run build` (`tsc && vite build`).
 - 백엔드 단위 테스트(실 API 미사용, mock):
   ```bash
-  python3 -m unittest test_toss_service test_toss_trading test_trailing_bot test_namu_service
+  python3 -m unittest test_toss_service test_toss_trading test_trailing_bot test_namu_service test_trade_sync
   ```
 - 키움 수명주기 테스트(임시 DB·모의 응답):
   ```bash

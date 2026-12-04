@@ -3,11 +3,11 @@ import type { ReactNode } from 'react'
 import {
   Card, CardContent, Box, Typography, Button, Chip, Alert, Skeleton,
   Table, TableBody, TableCell, TableContainer, TableHead, TableRow,
-  ToggleButton, ToggleButtonGroup,
+  ToggleButton, ToggleButtonGroup, TableSortLabel,
 } from '@mui/material'
 import RefreshIcon from '@mui/icons-material/Refresh'
 import AccountBalanceWalletIcon from '@mui/icons-material/AccountBalanceWallet'
-import { fetchHoldings, fetchPrices, syncNamuHoldings, syncTossHoldings } from '../api'
+import { fetchHoldings, fetchPrices, syncBrokerTrades, syncNamuHoldings, syncTossHoldings } from '../api'
 import type { NamuSyncResult } from '../api'
 
 export type HoldingBroker = 'namuh' | 'toss'
@@ -27,6 +27,39 @@ interface Props {
   onStockClick?: (code: string) => void
   onRowsLoaded?: (rows: BrokerHoldingRow[]) => void
   selectedCode?: string
+  // 동기화 결과: 관심종목에서 삭제된 보유종목 수, 새로 적재된 매매이력 수 (부모가 관심종목·매매이력 재조회)
+  onSynced?: (info: { watchlistRemoved: number; tradesInserted: number }) => void
+}
+
+type SortKey = 'broker' | 'name' | 'quantity' | 'avgPrice' | 'buy' | 'cur' | 'evalAmount' | 'profit' | 'rate'
+
+const COLUMNS: { key: SortKey; label: string; align: 'left' | 'right' }[] = [
+  { key: 'broker', label: '증권사', align: 'left' },
+  { key: 'name', label: '종목명', align: 'left' },
+  { key: 'quantity', label: '수량', align: 'right' },
+  { key: 'avgPrice', label: '평균단가', align: 'right' },
+  { key: 'buy', label: '매입금액', align: 'right' },
+  { key: 'cur', label: '현재가', align: 'right' },
+  { key: 'evalAmount', label: '평가금액', align: 'right' },
+  { key: 'profit', label: '평가손익', align: 'right' },
+  { key: 'rate', label: '수익률', align: 'right' },
+]
+
+// 정렬 값: 현재가 기반 컬럼은 시세 미수신(undefined/null)이면 NaN → 항상 맨 아래
+function sortValue(r: BrokerHoldingRow, key: SortKey, cur: number | null | undefined): string | number {
+  const buy = r.avgPrice * r.quantity
+  const price = typeof cur === 'number' ? cur : NaN
+  switch (key) {
+    case 'broker': return HOLDING_BROKER_LABELS[r.broker]
+    case 'name': return r.name
+    case 'quantity': return r.quantity
+    case 'avgPrice': return r.avgPrice
+    case 'buy': return buy
+    case 'cur': return price
+    case 'evalAmount': return price * r.quantity
+    case 'profit': return price * r.quantity - buy
+    case 'rate': return r.avgPrice > 0 ? (price - r.avgPrice) / r.avgPrice * 100 : NaN
+  }
 }
 
 const PRICE_CHUNK = 5
@@ -35,7 +68,7 @@ const fmt = (v: number): string => (Number.isFinite(v) && v !== 0 ? new Intl.Num
 const fmtRate = (v: number): string => (Number.isFinite(v) ? `${v > 0 ? '+' : ''}${v.toFixed(2)}%` : '-')
 const rateColor = (v: number): string => (!Number.isFinite(v) || v === 0 ? 'text.secondary' : v > 0 ? '#e11d48' : '#2563eb')
 
-export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selectedCode }: Props) {
+export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selectedCode, onSynced }: Props) {
   const [rows, setRows] = useState<BrokerHoldingRow[]>([])
   const [dbLoaded, setDbLoaded] = useState(false)
   // undefined = 조회 중, null = 조회 실패
@@ -44,6 +77,9 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
   const [syncInfo, setSyncInfo] = useState<Partial<Record<HoldingBroker, NamuSyncResult>>>({})
   const [errors, setErrors] = useState<string[]>([])
   const [filter, setFilter] = useState<HoldingBroker | 'all'>('all')
+  const [sortKey, setSortKey] = useState<SortKey | null>(null)  // null = 매입금액 내림차순(기본)
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
+  const [tradeLabel, setTradeLabel] = useState('')
   const generation = useRef(0)
   const requested = useRef<Set<string>>(new Set())
 
@@ -110,12 +146,51 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
         void loadPrices(synced.map((r) => r.code), gen)
       } catch { /* 직전 목록 유지 */ }
     }
+    const watchlistRemoved = Object.values(info).reduce((n, r) => n + (r && !r.cached ? r.watchlist_removed ?? 0 : 0), 0)
+
+    // ④ 체결내역 → 매매이력 증분 동기화 (서버 5분 쓰로틀)
+    let tradesInserted = 0
+    try {
+      const trades = await syncBrokerTrades()
+      if (generation.current !== gen) return
+      const tradeErrors: string[] = []
+      for (const [key, label] of [['namu', '나무'], ['toss', '토스']] as const) {
+        const r = trades[key]
+        if (!r) continue
+        if ('error' in r) tradeErrors.push(`${label} 매매이력 동기화 실패 (${r.error})`)
+        else if (!trades.cached) tradesInserted += r.inserted
+      }
+      setErrors((prev) => [...prev, ...tradeErrors])
+      setTradeLabel(`매매이력 ${trades.synced_at.slice(11, 16)}${tradesInserted ? ` +${tradesInserted}건` : ''}`)
+    } catch (e) {
+      setErrors((prev) => [...prev, `매매이력 동기화 실패 (${e instanceof Error ? e.message : ''})`])
+    }
     setSyncing(false)
-  }, [readDb, loadPrices])
+    if (watchlistRemoved || tradesInserted) onSynced?.({ watchlistRemoved, tradesInserted })
+  }, [readDb, loadPrices, onSynced])
 
   useEffect(() => { void load() }, [load])
 
   const visible = useMemo(() => rows.filter((r) => filter === 'all' || r.broker === filter), [rows, filter])
+  const sorted = useMemo(() => {
+    if (!sortKey) return visible
+    const sign = sortDir === 'asc' ? 1 : -1
+    return [...visible].sort((a, b) => {
+      const x = sortValue(a, sortKey, prices[a.code])
+      const y = sortValue(b, sortKey, prices[b.code])
+      if (typeof x === 'string' && typeof y === 'string') return sign * x.localeCompare(y, 'ko-KR')
+      const nx = Number(x), ny = Number(y)
+      if (!Number.isFinite(nx) && !Number.isFinite(ny)) return 0
+      if (!Number.isFinite(nx)) return 1
+      if (!Number.isFinite(ny)) return -1
+      return sign * (nx - ny)
+    })
+  }, [visible, sortKey, sortDir, prices])
+
+  const handleSort = (key: SortKey) => {
+    if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else { setSortKey(key); setSortDir('desc') }
+  }
   const totals = useMemo(() => {
     const buy = visible.reduce((s, r) => s + r.avgPrice * r.quantity, 0)
     const priced = visible.filter((r) => typeof prices[r.code] === 'number')
@@ -127,7 +202,7 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
   const syncLabel = (['namuh', 'toss'] as HoldingBroker[])
     .filter((b) => syncInfo[b])
     .map((b) => `${HOLDING_BROKER_LABELS[b]} ${syncInfo[b]!.synced_at.slice(11, 16)}`)
-    .join(' · ')
+    .join(' · ') + (tradeLabel ? ` · ${tradeLabel}` : '')
 
   const priceCell = (v: number | null | undefined, node: (n: number) => ReactNode) =>
     v === undefined ? <Skeleton variant="text" width={56} sx={{ ml: 'auto' }} /> : v === null ? '-' : node(v)
@@ -174,19 +249,21 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
             <Table size="small" sx={{ '& th, & td': { px: 1, py: 0.75, fontSize: '0.8rem', whiteSpace: 'nowrap' } }}>
               <TableHead>
                 <TableRow sx={{ '& th': { fontWeight: 700, bgcolor: 'action.hover', borderBottom: '2px solid', borderColor: 'divider' } }}>
-                  <TableCell>증권사</TableCell>
-                  <TableCell>종목명</TableCell>
-                  <TableCell align="right">수량</TableCell>
-                  <TableCell align="right">평균단가</TableCell>
-                  <TableCell align="right">매입금액</TableCell>
-                  <TableCell align="right">현재가</TableCell>
-                  <TableCell align="right">평가금액</TableCell>
-                  <TableCell align="right">평가손익</TableCell>
-                  <TableCell align="right">수익률</TableCell>
+                  {COLUMNS.map((c) => (
+                    <TableCell key={c.key} align={c.align} sortDirection={sortKey === c.key ? sortDir : false}>
+                      <TableSortLabel
+                        active={sortKey === c.key}
+                        direction={sortKey === c.key ? sortDir : 'desc'}
+                        onClick={() => handleSort(c.key)}
+                      >
+                        {c.label}
+                      </TableSortLabel>
+                    </TableCell>
+                  ))}
                 </TableRow>
               </TableHead>
               <TableBody>
-                {visible.map((r) => {
+                {sorted.map((r) => {
                   const cur = prices[r.code]
                   const buy = r.avgPrice * r.quantity
                   return (

@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   Container, Box, Typography, Button, Fade,
@@ -139,6 +139,18 @@ export default function KiwoomPage() {
     try { setTrades(await fetchTrades(code)) } catch { setTrades([]) } finally { setTradesLoading(false) }
   }, [])
 
+  // 보유종목 동기화 후: 관심종목(보유 중복 삭제)·현재 종목 매매이력(신규 체결) 재조회.
+  // BrokerHoldingsList의 load 의존성이므로 참조가 바뀌지 않도록 현재 종목은 ref로 읽는다.
+  const currentCode = useRef<string | undefined>(undefined)
+  currentCode.current = data?.info?.stk_cd
+  const handleHoldingsSynced = useCallback(({ watchlistRemoved, tradesInserted }: { watchlistRemoved: number; tradesInserted: number }) => {
+    if (watchlistRemoved) {
+      setWatchlistRefresh((v) => v + 1)
+      void loadWatchlistCodes()
+    }
+    if (tradesInserted && currentCode.current) void loadTrades(currentCode.current)
+  }, [loadTrades])
+
   const handleSearch = async () => {
     if (!pendingCode) { setError('종목을 선택하거나 6자리 코드를 입력하세요.'); return }
     setLoading(true); setError(null)
@@ -274,7 +286,7 @@ export default function KiwoomPage() {
       <WatchlistTable onStockClick={handleWatchlistStockClick} refreshTrigger={watchlistRefresh} />
 
       {/* 나무·토스 국내 보유종목 — 선택 시 아래 차트·매매이력 표시 */}
-      <BrokerHoldingsList onStockClick={handleWatchlistStockClick} onRowsLoaded={setHoldingRows} selectedCode={info?.stk_cd} />
+      <BrokerHoldingsList onStockClick={handleWatchlistStockClick} onRowsLoaded={setHoldingRows} selectedCode={info?.stk_cd} onSynced={handleHoldingsSynced} />
 
       {/* Search */}
       <Card sx={{ mb: 3, overflow: 'visible' }}>

@@ -4,6 +4,32 @@
 
 형식: `## YYYY-MM-DD` 아래에 Added / Changed / Fixed / Docs 로 구분.
 
+## 2026-12-02
+
+### Fixed (토스 미결제 매매가 매매이력에 없음)
+- 원인: 오늘 체결한 국내주식은 결제(T+2) 전까지 `settled=false`·`filledPrice=null`이라 `convert_toss`가 제외했고, 조회 `to`도 오늘까지라 예상 결제일이 미래인 미결제는 API가 반환하지 않았음(안랩 12/2 매도 사례).
+- `trade_sync.py`: 미결제 건을 금액/수량 평균 단가로 적재(메모 `토스 API (미결제)`), `to`를 +10일로 확장. 동기화 때마다 미결제 임시 건을 삭제 후 재적재해 결제 확정 건으로 대체(중복 방지). 테스트 갱신.
+
+### Fixed (토스 매매이력 날짜가 실제 체결일과 2영업일 어긋남)
+- 원인: 토스 `/transactions`의 `transactionTime`(결제 완료 건)은 체결시각이 아니라 **결제 처리시각(T+2)** 인데 `trade_sync.convert_toss`가 이를 `trade_date`로 사용 → 11/26·11/27 매도가 11/30·12/1로 표시됨.
+- `trade_sync.py`: `settlement_to_trade_date()`(주말·`KR_MARKET_HOLIDAYS` 제외 2영업일 전) 추가, `convert_toss`가 결제일에서 체결일을 환산. 휴장일 목록은 연 1회 갱신 필요.
+- `test_trade_sync.py`: 환산 테스트 추가.
+- Data: 기존 `toss:` 65건의 `trade_date`를 같은 규칙으로 일괄 보정(백업 `data/trades.db.bak_20261202_toss_date`). 하이브 매도는 11/26(5건)·11/27(5건), 매수는 11/23·11/24·11/25로 정정. 도커 이미지 재빌드·재기동.
+
+## 2026-11-27
+
+### Fixed (도커 빌드 실패 — 프론트 tsc 오류)
+- `docker-run.sh` 실행 시 `npm run build`(tsc)가 `BrokerHoldingsList.tsx` 오류 6건으로 실패. 매매이력 동기화·정렬 기능 작업이 덜 끝난 상태였음: ① `api/index.ts`에 `syncBrokerTrades`가 없음, ② `NamuSyncResult`에 `watchlist_removed`가 없음, ③ 정렬용 `TableSortLabel`·`COLUMNS`·`sorted`·`handleSort`가 화면에 연결되지 않아 미사용 오류.
+- `frontend/src/api/index.ts`: `NamuSyncResult.watchlist_removed?` 추가. `BrokerTradesSyncResult` 타입과 `syncBrokerTrades()`(`POST /api/broker-trades/sync`, 진행 중 요청 공유) 추가.
+- `BrokerHoldingsList.tsx`: 헤더를 `COLUMNS` + `TableSortLabel`로 바꿔 컬럼 클릭 정렬 연결(같은 컬럼 재클릭 시 방향 전환, 시세 미수신 행은 항상 맨 아래). 본문은 `sorted` 사용. 합계 행은 정렬과 무관.
+- `KiwoomPage.tsx`: `onSynced` 연결. 보유종목과 겹친 관심종목이 삭제되면 관심종목 표·코드를 다시 불러오고, 새 체결이 적재되면 현재 종목의 매매이력을 다시 불러옴. 콜백 참조가 바뀌면 동기화가 다시 돌기 때문에 현재 종목은 ref로 읽음.
+- 검증: `npm run build` 통과. mock 테스트 93건 통과(`test_trade_sync` 포함). `AGENTS.md` mock 테스트 명령에 `test_trade_sync` 추가.
+
+### Added (나무·토스 체결내역 → 매매이력 증분 동기화 + 보유종목의 관심종목 자동 제외)
+- `trade_sync.py` 신규: `POST /api/broker-trades/sync`(5분 쓰로틀, 증권사별 독립 처리·실패 격리), `GET /api/broker-trades/status`. `order_no`의 `namu:`/`toss:` 키로 중복을 막음. `main.py`에 라우터 등록, `kiwoom_fastapi/main.py` 일일 스냅샷 전에도 실행(실패해도 스냅샷은 계속). 테스트 `test_trade_sync.py`. 설계 `NAMU_OPENAPI_DESIGN.md` §10 신설.
+- `holdings_sync.py`: `remove_held_from_watchlist()`. 나무·토스 보유종목과 겹치는 관심종목을 동기화 트랜잭션 안에서 삭제하고, 응답에 `watchlist_removed`를 담음.
+- `BrokerHoldingsList.tsx`: 보유 동기화 뒤 매매이력 동기화(④) 단계를 실행. 동기화 라벨에 매매이력 시각과 신규 건수 표시, 실패 시 경고.
+
 ## 2026-11-25
 
 ### Data (나무·토스 체결내역 → 매매이력 1,350건 적재)
