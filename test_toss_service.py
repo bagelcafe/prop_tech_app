@@ -1,9 +1,12 @@
 import os
+import sqlite3
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
+import holdings_sync
 import toss_service
 
 
@@ -11,10 +14,89 @@ def response(data, status=200):
     return Mock(ok=status < 400, status_code=status, json=Mock(return_value=data))
 
 
+def use_temp_db(test):
+    """get_holdings가 holdings(toss)에 저장하므로 테스트마다 임시 DB를 사용한다."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    path = os.path.join(tmp.name, "trades.db")
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE holdings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, broker TEXT NOT NULL, stock_code TEXT NOT NULL,
+            stock_name TEXT NOT NULL, quantity INTEGER NOT NULL, avg_buy_price REAL NOT NULL,
+            updated_at TEXT NOT NULL, UNIQUE(broker, stock_code))""")
+    patcher = patch.object(holdings_sync, "DB_PATH", path)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    toss_service._last_sync = None
+    toss_service._last_sync_at = 0
+    return path
+
+
+def krw(symbol, name, quantity, purchase, amount="0"):
+    return {"symbol": symbol, "name": name, "currency": "KRW", "quantity": quantity,
+            "marketValue": {"purchaseAmount": purchase, "amount": amount}}
+
+
 class TossServiceTests(unittest.TestCase):
     def setUp(self):
         toss_service._token = None
         toss_service._token_expires_at = 0
+        self.db_path = use_temp_db(self)
+
+    def holdings(self, broker="toss"):
+        with sqlite3.connect(self.db_path) as conn:
+            return {r[0]: (r[1], r[2]) for r in conn.execute(
+                "SELECT stock_code, quantity, avg_buy_price FROM holdings WHERE broker = ?", (broker,))}
+
+    def seed(self, rows):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.executemany(
+                "INSERT INTO holdings (broker, stock_code, stock_name, quantity, avg_buy_price, updated_at) VALUES (?,?,?,?,?,?)",
+                [(b, c, c, q, p, "old") for b, c, q, p in rows])
+
+    @patch("toss_service.get_toss_data")
+    def test_holdings_saves_krw_items_to_db(self, get_data):
+        self.seed([("toss", "000660", 1, 100), ("toss", "005930", 5, 70000), ("namuh", "005930", 2, 60000)])
+        get_data.side_effect = [
+            [{"accountSeq": 1}, {"accountSeq": 2}],
+            {"items": [krw("000660", "SK하이닉스", "3", "5420593"),
+                       {"symbol": "AAPL", "name": "Apple", "currency": "USD", "quantity": "0.5",
+                        "marketValue": {"purchaseAmount": "100", "amount": "120"}}]},
+            {"items": [krw("000660", "SK하이닉스", "1", "1000000"), krw("0167A0", "SOL AI반도체TOP2플러스", "55", "1508435")]},
+            {"rate": "1400"},
+        ]
+        toss_service.get_holdings(Response())
+        self.assertEqual(self.holdings(), {"000660": (4, 1605148.25), "0167A0": (55, 27426.09)})
+        self.assertEqual(self.holdings("namuh"), {"005930": (2, 60000.0)})
+        self.assertEqual(holdings_sync.get_sync_state("toss")["item_count"], 2)
+
+    @patch("toss_service.get_toss_data")
+    def test_invalid_krw_item_keeps_db_and_still_returns_holdings(self, get_data):
+        self.seed([("toss", "000660", 1, 100)])
+        get_data.side_effect = [[{"accountSeq": 1}], {"items": [krw("000660", "SK하이닉스", "1.5", "100", "120")]}]
+        result = toss_service.get_holdings(Response())
+        self.assertEqual(result["total_eval_krw"], "120")
+        self.assertEqual(self.holdings(), {"000660": (1, 100.0)})
+        self.assertTrue(holdings_sync.get_sync_state("toss")["last_error"])
+
+    @patch("toss_service.get_toss_data", return_value=[])
+    def test_no_accounts_does_not_wipe_db(self, get_data):
+        self.seed([("toss", "000660", 1, 100)])
+        toss_service.get_holdings(Response())
+        self.assertEqual(self.holdings(), {"000660": (1, 100.0)})
+
+    @patch("toss_service.get_toss_data")
+    def test_sync_endpoint_is_throttled(self, get_data):
+        get_data.side_effect = [[{"accountSeq": 1}], {"items": [krw("000660", "SK하이닉스", "3", "300")]}]
+        app = FastAPI()
+        app.include_router(toss_service.router)
+        client = TestClient(app)
+        first = client.post("/api/toss/sync").json()
+        second = client.post("/api/toss/sync").json()
+        self.assertEqual((first["added"], first["cached"]), (1, False))
+        self.assertTrue(second["cached"])
+        self.assertEqual(get_data.call_count, 2)
+        self.assertEqual(client.get("/api/toss/status").json()["state"]["item_count"], 1)
 
     @patch.dict(os.environ, {"Toss_client_id": "client", "Toss_secret_key": "secret"})
     @patch("toss_service.requests.get")

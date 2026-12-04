@@ -9,7 +9,7 @@ import RefreshIcon from '@mui/icons-material/Refresh'
 import AddIcon from '@mui/icons-material/Add'
 import { useState, useMemo } from 'react'
 import type { AssetSummary, Holding, BrokerKey } from '../types'
-import type { TossHoldingsData } from '../api'
+import type { TossHoldingsData, NamuSyncResult } from '../api'
 import { BROKER_LABELS } from '../types'
 
 interface Props {
@@ -22,6 +22,10 @@ interface Props {
   tossHoldings: TossHoldingsData | null
   tossLoading: boolean
   tossError: string
+  namuSync: NamuSyncResult | null
+  namuLoading: boolean
+  namuError: string
+  namuManaged: boolean
 }
 
 function fmt(num: number): string {
@@ -72,7 +76,10 @@ const HEADERS: { key: SortKey; label: string; align: 'left' | 'right' }[] = [
   { key: 'rate', label: '수익률', align: 'right' },
 ]
 
-export default function HoldingsTable({ summary, loading, onRefresh, onAdd, onEdit, onDelete, tossHoldings, tossLoading, tossError }: Props) {
+export default function HoldingsTable({
+  summary, loading, onRefresh, onAdd, onEdit, onDelete, tossHoldings, tossLoading, tossError,
+  namuSync, namuLoading, namuError, namuManaged,
+}: Props) {
   const [filter, setFilter] = useState<BrokerKey | 'all'>('all')
   const [sortKey, setSortKey] = useState<SortKey | null>(null)
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
@@ -220,12 +227,18 @@ export default function HoldingsTable({ summary, loading, onRefresh, onAdd, onEd
                             {h.profit_rate > 0 ? '+' : ''}{h.profit_rate.toFixed(2)}%
                           </TableCell>
                           <TableCell align="center">
-                            <IconButton size="small" onClick={() => onEdit(h)}>
-                              <EditIcon fontSize="small" />
-                            </IconButton>
-                            <IconButton size="small" onClick={() => onDelete(h)}>
-                              <DeleteIcon fontSize="small" />
-                            </IconButton>
+                            {h.broker === 'namuh' && namuManaged ? (
+                              <Typography variant="caption" color="text.secondary">계좌 연동</Typography>
+                            ) : (
+                              <>
+                                <IconButton size="small" onClick={() => onEdit(h)}>
+                                  <EditIcon fontSize="small" />
+                                </IconButton>
+                                <IconButton size="small" onClick={() => onDelete(h)}>
+                                  <DeleteIcon fontSize="small" />
+                                </IconButton>
+                              </>
+                            )}
                           </TableCell>
                         </>
                       ) : live ? (
@@ -264,6 +277,27 @@ export default function HoldingsTable({ summary, loading, onRefresh, onAdd, onEd
             </TableBody>
           </Table>
         </Box>
+
+        {(filter === 'all' || filter === 'namuh') && (
+          <Box sx={{ mt: 3 }}>
+            <Divider sx={{ mb: 2 }} />
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1, flexWrap: 'wrap', gap: 1 }}>
+              <Typography variant="subtitle1" fontWeight={700}>나무증권 계좌 동기화</Typography>
+              {namuLoading && <Typography variant="body2" color="text.secondary">동기화 중...</Typography>}
+            </Box>
+            {namuSync && !namuError && (
+              <Alert severity="info" sx={{ mb: 2 }}>
+                나무증권 계좌와 동기화됨 ({namuSync.synced_at.slice(11, 16)}, {namuSync.item_count}종목, 예수금 {fmt(namuSync.cash_amount)}원
+                {!namuSync.cached && ` · 추가 ${namuSync.added} / 갱신 ${namuSync.updated} / 삭제 ${namuSync.removed}`}). 현재가는 키움 시세 기준입니다.
+              </Alert>
+            )}
+            {namuError && (
+              <Alert severity={namuManaged ? 'warning' : 'info'} sx={{ mb: 2 }}>
+                {namuManaged ? `나무증권 동기화 실패 — 마지막 동기화 기준 내역을 표시합니다. (${namuError})` : `나무증권 API 미설정 — 수동 등록 내역을 표시합니다. (${namuError})`}
+              </Alert>
+            )}
+          </Box>
+        )}
 
         {(filter === 'all' || filter === 'toss') && (
           <Box sx={{ mt: 3 }}>

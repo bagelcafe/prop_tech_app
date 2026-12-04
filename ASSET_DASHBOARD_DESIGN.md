@@ -26,6 +26,8 @@
 
 ### 2.2. 확장 포인트
 - 추후 각 증권사의 공식 Open API가 확보되면 `broker` 어댑터 인터페이스를 추가해 자동 동기화로 대체할 수 있도록, 저장 접근을 데이터 액세스 함수로 캡슐화한다.
+- 토스증권: 공식 API 실계좌 조회로 대체됨 → [TOSS_OPENAPI_DESIGN.md](./TOSS_OPENAPI_DESIGN.md).
+- 나무증권: NH Open API로 지정 계좌(`NAMU_Account_ID`) 보유 종목을 `holdings`(namuh)에 자동 동기화하도록 설계됨 → [NAMU_OPENAPI_DESIGN.md](./NAMU_OPENAPI_DESIGN.md).
 - 일별 자산 추이는 장 마감 후 스케줄러가 당일 1회 스냅샷을 기록하여 누적한다 (§6.4).
 
 ## 3. UI 레이아웃

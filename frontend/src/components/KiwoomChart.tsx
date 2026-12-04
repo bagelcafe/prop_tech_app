@@ -2,12 +2,14 @@ import { useMemo, useState, useCallback, useRef } from 'react'
 import { Card, CardContent, Typography, Box } from '@mui/material'
 import {
   ComposedChart, Line, XAxis, YAxis, CartesianGrid,
-  Tooltip, ResponsiveContainer, Customized,
+  Tooltip, ResponsiveContainer, Customized, ReferenceLine,
   BarChart, Bar, Cell,
 } from 'recharts'
 import type { ChartCandle, Trade } from '../types'
 
-interface Props { data: ChartCandle[]; stockName?: string; isUp?: boolean; trades?: Trade[] }
+export interface AvgPriceLine { label: string; price: number; color: string }
+
+interface Props { data: ChartCandle[]; stockName?: string; isUp?: boolean; trades?: Trade[]; avgLines?: AvgPriceLine[] }
 
 const parseDate = (dt: string) => {
   if (!dt || dt.length < 8) return dt
@@ -133,7 +135,7 @@ function OHLCTooltip({ active, payload, label }: {
 }
 
 // ── 메인 컴포넌트 ────────────────────────────────────────────────────────
-export default function KiwoomChart({ data, stockName, trades = [] }: Props) {
+export default function KiwoomChart({ data, stockName, trades = [], avgLines = [] }: Props) {
   const [coords, setCoords] = useState<ChartCoords | null>(null)
   const coordsRef = useRef<ChartCoords | null>(null)
   const captureSigRef = useRef('')
@@ -450,6 +452,17 @@ export default function KiwoomChart({ data, stockName, trades = [] }: Props) {
                 </Typography>
               </Box>
             ))}
+            {avgLines.map((l) => {
+              const inRange = l.price >= minP && l.price <= maxP
+              return (
+                <Box key={l.label} sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                  <Box sx={{ width: 18, borderTop: `2px dashed ${l.color}` }} />
+                  <Typography variant="caption" sx={{ color: l.color, fontWeight: 700, fontSize: '0.72rem' }}>
+                    {l.label} 평단 {Math.round(l.price).toLocaleString()}{inRange ? '' : ' (차트 범위 밖)'}
+                  </Typography>
+                </Box>
+              )
+            })}
             <Typography variant="caption" color="text.secondary">최근 {chartData.length}일</Typography>
           </Box>
         </Box>
@@ -475,6 +488,13 @@ export default function KiwoomChart({ data, stockName, trades = [] }: Props) {
               <Line type="monotone" dataKey="ma5"   stroke="#ef4444" strokeWidth={1.5} dot={false} connectNulls isAnimationActive={false} />
               <Line type="monotone" dataKey="ma20"  stroke="#22c55e" strokeWidth={1.5} dot={false} connectNulls isAnimationActive={false} />
               <Line type="monotone" dataKey="ma120" stroke="#a855f7" strokeWidth={1.5} dot={false} connectNulls isAnimationActive={false} />
+
+              {/* 보유 평균단가선 (차트 범위 밖이면 숨김, 헤더에 표기) */}
+              {avgLines.map((l) => (
+                <ReferenceLine key={l.label} y={l.price} stroke={l.color} strokeDasharray="6 4" strokeWidth={1.5}
+                  ifOverflow="hidden" isFront={false}
+                  label={{ value: `${l.label} 평단`, position: 'insideTopLeft', fill: l.color, fontSize: 10, fontWeight: 700 }} />
+              ))}
 
               {/* 캔들스틱 레이어 */}
               <Customized

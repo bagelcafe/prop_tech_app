@@ -29,7 +29,7 @@
 - 백엔드: Python / FastAPI. 진입점 `main.py`. 키움 서브앱 `kiwoom_fastapi/`, 토스 조회 `toss_service.py`, 토스 실시간 `toss_realtime.py`, 주문 `toss_trading.py`, 감시봇 `trailing_bot.py` + `bot_router.py`.
 - 프론트: `frontend/` (React + MUI + Vite). 빌드 산출물은 `static/dist/`로, FastAPI가 SPA로 서빙.
 - 데이터: SQLite `trades.db`(키움/봇 공용), `stats.json`. 로컬은 프로젝트 루트, 도커는 `APP_DATA_DIR=/app/data`.
-- 설계 문서: `README.md`, `ASSET_DASHBOARD_DESIGN.md`, `TOSS_OPENAPI_DESIGN.md`, `TRAILING_BOT_DESIGN.md`.
+- 설계 문서: `README.md`, `ASSET_DASHBOARD_DESIGN.md`, `TOSS_OPENAPI_DESIGN.md`, `NAMU_OPENAPI_DESIGN.md`, `TRAILING_BOT_DESIGN.md`.
 
 ## 2. 빌드 · 테스트 명령
 
@@ -38,7 +38,7 @@
 - 프론트 빌드(타입체크 포함): `cd frontend && npm run build` (`tsc && vite build`).
 - 백엔드 단위 테스트(실 API 미사용, mock):
   ```bash
-  python3 -m unittest test_toss_service test_toss_trading test_trailing_bot
+  python3 -m unittest test_toss_service test_toss_trading test_trailing_bot test_namu_service test_trade_sync
   ```
 - 키움 수명주기 테스트(임시 DB·모의 응답):
   ```bash

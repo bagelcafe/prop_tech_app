@@ -11,8 +11,8 @@ import AssetTrendChart from '../components/AssetTrendChart'
 import CumulativeAssetChart from '../components/CumulativeAssetChart'
 import PeakComparison from '../components/PeakComparison'
 import MonthlyReturnChart from '../components/MonthlyReturnChart'
-import { fetchAssetSummary, fetchAssetTrend, fetchTossHoldings, deleteHolding } from '../api'
-import type { TossHoldingsData, TossHolding } from '../api'
+import { fetchAssetSummary, fetchAssetTrend, fetchTossHoldings, deleteHolding, syncNamuHoldings, NamuSyncError } from '../api'
+import type { TossHoldingsData, TossHolding, NamuSyncResult } from '../api'
 import type { AssetSummary, AssetTrendPoint, Holding } from '../types'
 
 export default function AssetsPage() {
@@ -22,6 +22,11 @@ export default function AssetsPage() {
   const [tossHoldings, setTossHoldings] = useState<TossHoldingsData | null>(null)
   const [tossLoading, setTossLoading] = useState(false)
   const [tossError, setTossError] = useState('')
+  const [namuSync, setNamuSync] = useState<NamuSyncResult | null>(null)
+  const [namuLoading, setNamuLoading] = useState(false)
+  const [namuError, setNamuError] = useState('')
+  // API 미설정(503)이 아니면 나무 내역은 API가 원본이므로 수동 편집을 막는다
+  const [namuManaged, setNamuManaged] = useState(true)
   const [toast, setToast] = useState<{ msg: string; sev: 'success' | 'error' } | null>(null)
 
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -62,11 +67,27 @@ export default function AssetsPage() {
     }
   }, [])
 
+  // 나무증권은 서버 DB 동기화가 끝난 뒤 요약을 1회 조회 (실패 시 기존 DB 내역으로 요약)
+  const syncNamuAndLoadSummary = useCallback(async () => {
+    setNamuLoading(true)
+    setNamuError('')
+    try {
+      setNamuSync(await syncNamuHoldings())
+      setNamuManaged(true)
+    } catch (e) {
+      setNamuManaged(!(e instanceof NamuSyncError && e.status === 503))
+      setNamuError(e instanceof Error ? e.message : '나무증권 동기화 실패')
+    } finally {
+      setNamuLoading(false)
+    }
+    await loadSummary()
+  }, [loadSummary])
+
   useEffect(() => {
-    loadSummary()
+    void syncNamuAndLoadSummary()
     loadTrend()
     loadTossHoldings()
-  }, [loadSummary, loadTrend, loadTossHoldings])
+  }, [syncNamuAndLoadSummary, loadTrend, loadTossHoldings])
 
   const handleAdd = () => { setEditTarget(null); setDialogOpen(true) }
   const handleEdit = (h: Holding) => { setEditTarget(h); setDialogOpen(true) }
@@ -153,14 +174,18 @@ export default function AssetsPage() {
       <Box sx={{ mb: 3 }}>
         <HoldingsTable
           summary={displaySummary}
-          loading={loading || tossLoading}
-          onRefresh={() => { void loadSummary(); void loadTossHoldings() }}
+          loading={loading || tossLoading || namuLoading}
+          onRefresh={() => { void syncNamuAndLoadSummary(); void loadTossHoldings() }}
           onAdd={handleAdd}
           onEdit={handleEdit}
           onDelete={(h) => setDeleteTarget(h)}
           tossHoldings={domesticToss}
           tossLoading={tossLoading}
           tossError={tossError}
+          namuSync={namuSync}
+          namuLoading={namuLoading}
+          namuError={namuError}
+          namuManaged={namuManaged}
         />
       </Box>
 
@@ -189,6 +214,7 @@ export default function AssetsPage() {
         onClose={() => setDialogOpen(false)}
         editTarget={editTarget}
         onSaved={handleSaved}
+        hideNamu={namuManaged}
       />
 
       <Dialog open={!!deleteTarget} onClose={() => setDeleteTarget(null)}>
