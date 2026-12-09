@@ -184,6 +184,8 @@ class AssetLifecycleIntegrationTests(unittest.TestCase):
             self.root = importlib.import_module("main")
         self.contexts.enter_context(patch.object(self.root, "get_today_logger"))
         self.contexts.enter_context(patch.object(self.root.stats_service, "record_request"))
+        # 루트 앱은 /kiwoom/* 에 인증을 요구한다 → 테스트용 비밀번호로 로그인한 클라이언트를 쓴다.
+        self.contexts.enter_context(patch.dict(os.environ, {"APP_PASSWORD": "lifespan-test-password"}))
         self.contexts.enter_context(patch.object(
             httpx.AsyncClient, "send", side_effect=AssertionError("Unexpected broker HTTP request")
         ))
@@ -206,12 +208,18 @@ class AssetLifecycleIntegrationTests(unittest.TestCase):
         finally:
             self.stopped.set()
 
+    def login(self, client):
+        res = client.post("/api/auth/login", json={"password": "lifespan-test-password"})
+        self.assertEqual(res.status_code, 200)
+        return client
+
     def test_root_initializes_database_and_asset_endpoints(self):
         payload = {
             "broker": "mirae", "stock_code": "000660", "stock_name": "SK Hynix",
             "quantity": 2, "avg_buy_price": 100000,
         }
         with TestClient(self.root.app) as client:
+            self.login(client)
             self.assertTrue(self.started.wait(timeout=2))
             task = kiwoom.app.state.snapshot_task
             self.token.assert_awaited_once()
@@ -261,6 +269,7 @@ class AssetLifecycleIntegrationTests(unittest.TestCase):
             )
         for _ in range(2):
             with TestClient(self.root.app) as client:
+                self.login(client)
                 self.assertEqual(client.get("/kiwoom/api/holdings").status_code, 200)
                 with sqlite3.connect(self.db_path) as connection:
                     self.assertEqual(connection.execute("SELECT COUNT(*) FROM trades").fetchone()[0], 1)

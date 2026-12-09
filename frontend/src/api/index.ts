@@ -42,6 +42,38 @@ export async function fetchStats(
   return res.json()
 }
 
+export async function fetchVisitors(): Promise<{ today_visitors: number; total_visitors: number }> {
+  const res = await fetch('/api/visitors')
+  if (!res.ok) throw new Error(`Visitors fetch failed: ${res.status}`)
+  return res.json()
+}
+
+// ── Auth APIs ────────────────────────────────────────────────────────────────
+
+export interface AuthStatus { configured: boolean; authenticated: boolean }
+
+export async function fetchAuthStatus(): Promise<AuthStatus> {
+  const res = await fetch('/api/auth/status', { cache: 'no-store' })
+  if (!res.ok) throw new Error(`Auth status failed: ${res.status}`)
+  return res.json()
+}
+
+export async function login(password: string): Promise<void> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({}))
+    throw new Error(typeof error.detail === 'string' ? error.detail : `로그인 실패 (HTTP ${res.status})`)
+  }
+}
+
+export async function logout(): Promise<void> {
+  await fetch('/api/auth/logout', { method: 'POST' })
+}
+
 export async function fetchConfig(): Promise<{ enable_adsense: boolean }> {
   const res = await fetch('/api/config')
   if (!res.ok) throw new Error('Config fetch failed')

@@ -85,9 +85,32 @@ prop_tech_app/
 4.  **접속**
     *   웹 브라우저에서 `http://localhost:8000` 접속
 
+## 인증·접근 제어
+
+부동산 실거래가 조회만 공개이고, 계좌·매매·봇·통계 API는 관리자 로그인이 필요합니다(`auth.py`).
+
+- **기본 차단**: `/api/*`, `/kiwoom/*` 는 공개 목록(`auth.PUBLIC_PATHS`: `/api/config`, `/api/regions`, `/api/search`, `/api/visitors`, `/api/auth/*`, `/kiwoom/conditions` 화면)을 빼고 모두 로그인 필요. 새 라우터도 자동으로 보호됩니다. HTTP와 WebSocket(`/api/toss/ws/*`) 모두 검사합니다.
+- **로그인**: 사이드바 "관리자 로그인" → 비밀번호 입력. 서버가 HMAC 서명 세션 쿠키(`HttpOnly`, `SameSite=Strict`)를 발급합니다. 비밀번호를 바꾸면 기존 세션은 모두 무효화됩니다. IP별 15분 내 5회 실패 시 잠금(429).
+- **CSRF**: 상태 변경 요청(POST/PUT/PATCH/DELETE)과 WebSocket의 `Origin` 이 `Host` 와 다르면 403.
+- **API 문서**: `/docs`, `/redoc`, `/openapi.json` 은 기본 비활성. `ENABLE_API_DOCS=1` 일 때만 열립니다. uvicorn은 `--no-server-header` 로 실행합니다.
+- **통계**: 접속 IP·URL 로그가 담긴 `/api/stats` 는 로그인 필요. 사이드바 방문자 수는 숫자만 주는 공개 `/api/visitors` 를 씁니다.
+
+`.env` 설정:
+
+| 변수 | 설명 |
+|---|---|
+| `APP_PASSWORD` | **필수**. 관리자 비밀번호(긴 무작위 값 권장). 없으면 보호 API가 503으로 잠깁니다(fail-closed). |
+| `APP_SESSION_SECRET` | 선택. 세션 서명 키(32자 이상 무작위). 없으면 기동 시 난수 → 재시작하면 다시 로그인. 생성: `python3 -c "import secrets;print(secrets.token_urlsafe(48))"` |
+| `APP_SESSION_TTL_HOURS` | 선택. 세션 유효시간(기본 12). |
+| `APP_COOKIE_SECURE` | HTTPS 뒤에서 `1` → 쿠키 `Secure` + HSTS. 평문 HTTP로 접속하면 로그인이 유지되지 않으니 HTTPS 적용 후에만 켜세요. |
+| `APP_ALLOWED_ORIGINS` | 선택. 프록시 등으로 `Host` 와 다른 Origin을 허용할 때(쉼표 구분, 예: `https://example.com`). |
+| `ENABLE_API_DOCS` | 선택. `1` 이면 Swagger/ReDoc 노출(개발용). |
+
+**HTTPS**: 앱은 평문 HTTP(8000)로 뜹니다. 외부 공개 시 리버스 프록시(Caddy, nginx + Let's Encrypt 등)로 TLS를 종단하고 8000 포트는 외부에서 막은 뒤 `APP_COOKIE_SECURE=1` 을 설정하세요. Caddy 예시: `example.com { reverse_proxy 127.0.0.1:8000 }`.
+
 ## 토스 계좌 보유종목
 
-토스 계좌 내역은 자산 조회 화면을 열면 자동으로 조회됩니다. 앱은 별도의 계좌 조회 인증을 요구하지 않으므로, 서버와 프록시는 신뢰할 수 있는 사용자만 접근할 수 있도록 방화벽 또는 인증 게이트웨이로 보호해야 합니다. 외부 접속 시 HTTPS를 사용하세요.
+토스 계좌 내역은 자산 조회 화면을 열면 자동으로 조회됩니다. 자산·매매·봇 화면과 API는 관리자 로그인이 필요합니다(아래 "인증·접근 제어"). 외부 접속 시 HTTPS를 사용하세요.
 
 토스 계좌 보유종목은 실시간 읽기 전용이며 수동 등록 내역을 변경하지 않습니다. 조회 성공 시 보유종목 표와 현재 요약의 수동 토스 내역을 실제 계좌 내역으로 대체하며, 달러 자산은 토스의 조회 시점 USD/KRW 표시 환율로 환산합니다. 환율 변동은 과거 매입 환율이 아닌 현재 환율을 매입액과 평가액 모두에 적용합니다. 자산 추이는 기존 수동 기록 기준이며 실시간 토스 내역을 포함하지 않습니다.
 

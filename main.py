@@ -21,6 +21,7 @@ from trade_sync import router as trade_sync_router
 from toss_realtime import router as toss_realtime_router
 from bot_router import router as bot_router
 import trailing_bot
+import auth
 
 # --- 로깅 설정 ---
 # 앱/봇 로거를 INFO로 올려 감시봇 tick·서킷브레이커 로그가 컨테이너 stdout에 보이도록 한다.
@@ -78,12 +79,24 @@ async def lifespan(application: FastAPI):
                 logging.getLogger("trailing_bot").exception("봇 tick 루프 종료 중 오류")
 
 
-app = FastAPI(lifespan=lifespan)
+# API 문서(/docs, /redoc, /openapi.json)는 엔드포인트 지도를 노출하므로 기본 비공개.
+_docs = auth.docs_enabled()
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
+app.include_router(auth.router)
 app.include_router(toss_router)
 app.include_router(namu_router)
 app.include_router(trade_sync_router)
 app.include_router(toss_realtime_router)
 app.include_router(bot_router)
+
+# 인증 미들웨어(HTTP + WebSocket 모두 검사). /api/*, /kiwoom/* 는 auth.PUBLIC_PATHS 를 제외하고 로그인 필요.
+# 접속 기록 미들웨어보다 먼저 등록 → 안쪽에서 실행되어 거부(401/403)도 접속 로그에 남는다.
+app.add_middleware(auth.AuthMiddleware)
 
 # 미들웨어: 접속 기록 로깅
 @app.middleware("http")
@@ -183,6 +196,17 @@ def search_apt_data(
         
     data = service.get_real_estate_data(code, dong, type, start_month, end_month)
     return data
+
+@app.get("/api/visitors")
+def get_visitors():
+    """공개 사이드바용 방문자 수(숫자만). IP·URL 로그가 담긴 /api/stats 는 로그인 필요."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    data = stats_service.get_stats(today, today)
+    today_record = next((h for h in data.get("history", []) if h.get("date") == today), {})
+    return {
+        "today_visitors": int(today_record.get("visitors", 0) or 0),
+        "total_visitors": int(data.get("summary", {}).get("total_visitors", 0) or 0),
+    }
 
 @app.get("/api/stats")
 def get_stats(

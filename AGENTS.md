@@ -38,7 +38,7 @@
 - 프론트 빌드(타입체크 포함): `cd frontend && npm run build` (`tsc && vite build`).
 - 백엔드 단위 테스트(실 API 미사용, mock):
   ```bash
-  python3 -m unittest test_toss_service test_toss_trading test_trailing_bot test_namu_service test_trade_sync
+  python3 -m unittest test_auth test_toss_service test_toss_trading test_trailing_bot test_namu_service test_trade_sync
   ```
 - 키움 수명주기 테스트(임시 DB·모의 응답):
   ```bash
@@ -67,6 +67,7 @@
 
 - 기존 코드의 스타일·라이브러리·패턴을 따른다. 불필요한 리팩터링은 피한다.
 - Python 3.9 호환을 유지한다(예: `X | None` 금지 → `Optional[X]`). 런타임은 3.9, 도커 이미지는 3.12.
+- 인증: `/api/*`·`/kiwoom/*` 는 `auth.AuthMiddleware` 가 기본 차단한다. 공개가 필요한 경로만 `auth.PUBLIC_PATHS` 에 추가하고, 계좌·매매·봇 데이터는 절대 공개 목록에 넣지 않는다.
 - 시크릿(`.env`, 토큰, 계좌번호)은 커밋·로그·응답에 노출하지 않는다. `.env`는 값 변경만 하고 시크릿 값은 출력하지 않는다.
 - 외부(토스/키움) 응답은 신뢰하지 않고 형식·범위를 검증한다. 금액은 `Decimal`로 계산한다.
 - 파괴적 작업(데이터 삭제·덮어쓰기, 강제 컨테이너 제거)은 백업 후 수행하고 영향·되돌림 가능 여부를 밝힌다.

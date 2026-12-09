@@ -17,13 +17,16 @@ import ManageSearchIcon from '@mui/icons-material/ManageSearch'
 import PublicIcon from '@mui/icons-material/Public'
 import ExpandLessIcon from '@mui/icons-material/ExpandLess'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
-import { fetchStats } from '../api'
+import LockIcon from '@mui/icons-material/Lock'
+import LogoutIcon from '@mui/icons-material/Logout'
+import { fetchVisitors } from '../api'
+import { useAuth } from '../auth'
 
 const DRAWER_WIDTH = 260
 
 const NAV_ITEMS = [
-  { label: '부동산 실거래가', path: '/', icon: <ApartmentIcon /> },
-  { label: '접속 통계', path: '/stats', icon: <BarChartIcon /> },
+  { label: '부동산 실거래가', path: '/', icon: <ApartmentIcon />, private: false },
+  { label: '접속 통계', path: '/stats', icon: <BarChartIcon />, private: true },
 ]
 
 const EXTERNAL_LINKS = [
@@ -38,6 +41,7 @@ export default function AppShell({ children }: Props) {
   const { pathname } = useLocation()
   const theme = useTheme()
   const isMobile = useMediaQuery(theme.breakpoints.down('md'))
+  const { authenticated, logout } = useAuth()
 
   // PC: 기본 열림, 모바일: 기본 닫힘
   const [open, setOpen] = useState(!isMobile)
@@ -53,19 +57,9 @@ export default function AppShell({ children }: Props) {
   }, [isMobile])
 
   useEffect(() => {
-    fetchStats().then((data) => {
-      let uniqueIPs = 0
-      const today = new Date().toISOString().slice(0, 10)
-      const todayRecord = data.history?.find((h) => h.date === today)
-
-      if (todayRecord?.visitors) {
-        uniqueIPs = todayRecord.visitors
-      } else if (data.today_logs && data.today_logs.length > 0) {
-        uniqueIPs = new Set(data.today_logs.map((l) => l.ip)).size
-      }
-
-      setTodayVisitors(uniqueIPs.toLocaleString())
-      setTotalVisitors(data.summary.total_visitors.toLocaleString())
+    fetchVisitors().then((data) => {
+      setTodayVisitors(data.today_visitors.toLocaleString())
+      setTotalVisitors(data.total_visitors.toLocaleString())
     }).catch(() => { /* silent */ })
   }, [])
 
@@ -107,7 +101,7 @@ export default function AppShell({ children }: Props) {
           MENU
         </Typography>
         <List disablePadding>
-          {NAV_ITEMS.map((item) => (
+          {NAV_ITEMS.filter((item) => authenticated || !item.private).map((item) => (
             <ListItem key={item.path} disablePadding>
               <ListItemButton
                 selected={pathname === item.path}
@@ -123,6 +117,8 @@ export default function AppShell({ children }: Props) {
               </ListItemButton>
             </ListItem>
           ))}
+          {/* 개인 자산·매매 메뉴는 로그인 후에만 노출 */}
+          {authenticated && (<>
           <ListItem disablePadding>
             <ListItemButton selected={pathname.startsWith('/assets')} onClick={() => setAssetsOpen((value) => !value)}>
               <ListItemIcon sx={{ minWidth: 36, color: pathname.startsWith('/assets') ? 'primary.main' : 'text.secondary' }}>
@@ -180,6 +176,20 @@ export default function AppShell({ children }: Props) {
               </ListItemIcon>
               <ListItemText primary="토스주식" primaryTypographyProps={{ fontSize: '0.875rem', fontWeight: pathname === '/toss' ? 600 : 400 }} />
             </ListItemButton>
+          </ListItem>
+          </>)}
+          <ListItem disablePadding>
+            {authenticated ? (
+              <ListItemButton onClick={() => { void logout(); handleNavClick('/') }}>
+                <ListItemIcon sx={{ minWidth: 36, color: 'text.secondary' }}><LogoutIcon /></ListItemIcon>
+                <ListItemText primary="로그아웃" primaryTypographyProps={{ fontSize: '0.875rem' }} />
+              </ListItemButton>
+            ) : (
+              <ListItemButton selected={pathname === '/assets'} onClick={() => handleNavClick('/assets')}>
+                <ListItemIcon sx={{ minWidth: 36, color: 'text.secondary' }}><LockIcon /></ListItemIcon>
+                <ListItemText primary="관리자 로그인" primaryTypographyProps={{ fontSize: '0.875rem' }} />
+              </ListItemButton>
+            )}
           </ListItem>
         </List>
       </Box>
