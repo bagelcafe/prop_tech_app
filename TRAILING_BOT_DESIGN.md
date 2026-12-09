@@ -232,11 +232,14 @@ if price <= stop_price * (1 - SLIPPAGE_GUARD):   # stop 보다 더 아래로 뚫
 9. **가격 신선도**: `prices.timestamp`가 null이거나 과도하게 오래되면 그 tick은 집행 보류.
 10. **금액 동의**: 1억원 이상 주문은 `confirmHighValueOrder` 필요 — 대형 포지션 시 사전 설정.
 11. **감사 로그**: 모든 주문/수정/취소 요청·응답을 (시크릿·계좌번호 제외) 기록. 사후 추적 가능.
+13. **API 인증**: `/api/bot/*`(등록·승인·해제·긴급정지·재개)와 실시간 WebSocket은 `auth.AuthMiddleware`가 관리자 세션 쿠키를 요구한다. 미로그인 401, `APP_PASSWORD` 미설정 503(잠금), 다른 Origin의 쓰기·WebSocket 403. 자세한 내용은 README "인증·접근 제어".
 12. **Rate limit 준수**: 조건주문은 `CONDITIONAL_ORDER` 그룹 제한. modify를 매 tick 무조건 하지 말고 **"고점이 의미있게 갱신됐고 stop 이동폭이 호가단위 이상일 때만"** 호출(디바운스). 기존 `get_toss_data`의 429+Retry-After 재시도 패턴 재사용.
 
 ---
 
 ## 8. REST 인터페이스 (`/api/bot/*`)
+
+모든 엔드포인트는 관리자 로그인(세션 쿠키)이 필요하다(§7-13).
 
 | 메서드/경로 | 기능 |
 |---|---|

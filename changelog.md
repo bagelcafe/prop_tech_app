@@ -4,6 +4,19 @@
 
 형식: `## YYYY-MM-DD` 아래에 Added / Changed / Fixed / Docs 로 구분.
 
+## 2026-12-09
+
+### Fixed (보안: API 전체 무인증 — 계좌 정보 노출·감시봇 원격 제어 가능)
+- 외부 보안 점검에서 `/api/toss/holdings`, `/api/namu/status`, `/api/broker-trades/status`, `/api/stats` 가 누구에게나 응답하고, `/api/bot/*`(스탑 등록·승인·해제·긴급정지)까지 인증 없이 처리 단계에 도달함이 확인됨.
+- `auth.py` 신규: 비밀번호 로그인(`POST /api/auth/login`, `/logout`, `GET /status`) + HMAC 서명 무상태 세션 쿠키(`HttpOnly`, `SameSite=Strict`, 기본 12시간, 비밀번호 변경 시 전 세션 무효). 순수 ASGI `AuthMiddleware` 가 HTTP·WebSocket 모두에서 `/api/*`·`/kiwoom/*` 를 **기본 차단**하고 부동산 조회 등 `PUBLIC_PATHS` 만 공개. `APP_PASSWORD` 미설정 시 503(fail-closed). 다른 Origin의 쓰기·WebSocket·로그인은 403. 로그인 실패 IP별 15분 5회 제한(429). 보호 응답 `Cache-Control: no-store`, 전 응답 `nosniff`/`X-Frame-Options: DENY`/`Referrer-Policy`, `APP_COOKIE_SECURE=1` 이면 쿠키 Secure + HSTS.
+- `main.py`: 인증 라우터·미들웨어 등록(접속 기록 미들웨어 안쪽 → 거부 요청도 로그에 남음). `/docs`·`/redoc`·`/openapi.json` 기본 비활성(`ENABLE_API_DOCS=1` 에서만). IP·URL 로그가 담긴 `/api/stats` 는 보호하고, 사이드바용 공개 `/api/visitors`(방문자 수만) 추가.
+- `Dockerfile`, `run.sh`: uvicorn `--no-server-header`.
+- 프론트: `frontend/src/auth.tsx` 신규(AuthProvider, 401 감지 fetch 래퍼, 로그인 화면, `RequireAuth`). `App.tsx` 에서 키움·조건검색·토스·자산·통계 화면을 `RequireAuth` 로 감쌈. `AppShell.tsx` 는 로그인 전 개인 메뉴를 숨기고 "관리자 로그인"/"로그아웃" 항목 추가, 방문자 수는 `/api/visitors` 사용. `api/index.ts` 에 auth·visitors 함수 추가.
+- 테스트: `test_auth.py` 신규(20건: 토큰 위조·만료, 401/503/403/429, WebSocket 차단, `main.app` 의 모든 `/api` 라우트 보호·문서 비활성 확인). `test_kiwoom_lifespan.py` 는 루트 앱 호출 전 로그인하도록 갱신.
+- **배포 시 필수**: `.env` 에 `APP_PASSWORD`(권장: `APP_SESSION_SECRET` 도) 설정 후 재기동. 설정하지 않으면 개인 화면·봇 API가 잠김(부동산 조회는 정상).
+- 남은 과제: HTTPS 미적용(평문 HTTP 8000). 리버스 프록시로 TLS 적용 후 `APP_COOKIE_SECURE=1` — README "인증·접근 제어" 참고.
+- Docs: `README.md`("인증·접근 제어" 신설), `TRAILING_BOT_DESIGN.md`(§7-13, §8), `AGENTS.md`(테스트 명령·인증 규칙).
+
 ## 2026-12-02
 
 ### Fixed (토스 미결제 매매가 매매이력에 없음)

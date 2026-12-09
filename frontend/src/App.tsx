@@ -8,6 +8,7 @@ import ConditionSearchPage from './pages/ConditionSearchPage'
 import StatsPage from './pages/StatsPage'
 import AssetsPage from './pages/AssetsPage'
 import OverseasAssetsPage from './pages/OverseasAssetsPage'
+import { RequireAuth } from './auth'
 
 export default function App() {
   return (
@@ -15,12 +16,12 @@ export default function App() {
       <AppShell>
         <Routes>
           <Route path="/" element={<RealEstatePage />} />
-          <Route path="/kiwoom" element={<KiwoomPage />} />
-          <Route path="/kiwoom/conditions" element={<ConditionSearchPage />} />
-          <Route path="/toss" element={<TossPage />} />
-          <Route path="/assets" element={<AssetsPage />} />
-          <Route path="/assets/overseas" element={<OverseasAssetsPage />} />
-          <Route path="/stats" element={<StatsPage />} />
+          <Route path="/kiwoom" element={<RequireAuth><KiwoomPage /></RequireAuth>} />
+          <Route path="/kiwoom/conditions" element={<RequireAuth><ConditionSearchPage /></RequireAuth>} />
+          <Route path="/toss" element={<RequireAuth><TossPage /></RequireAuth>} />
+          <Route path="/assets" element={<RequireAuth><AssetsPage /></RequireAuth>} />
+          <Route path="/assets/overseas" element={<RequireAuth><OverseasAssetsPage /></RequireAuth>} />
+          <Route path="/stats" element={<RequireAuth><StatsPage /></RequireAuth>} />
         </Routes>
       </AppShell>
     </Box>
