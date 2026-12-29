@@ -74,6 +74,8 @@ OAuth2 **client_credentials** 방식.
 - 이어서 `GET /api/v1/prices?symbols=`로 현재가 조회. 두 호출은 **같은 토큰을 공유**한다.
 - 키움종목 화면의 관심종목 요약도 이 현재가와 `/api/v1/candles?interval=1d`를 사용한다.
   최근 65영업일의 고가·저가와 전일 종가 대비 등락률을 서버에서 계산해 키움 토큰에 의존하지 않는다.
+- 키움주식 → 종목조회 화면의 종목 검색·선택·상세와 차트도 토스 검색·현재가·캔들 API를 사용하며 키움 토큰을 조회하지 않는다. 관심종목·매매이력·보유종목의 `/kiwoom/api/` 경로는 기존 DB API이고, 보유목록의 일괄 현재가는 나무 API를 사용한다.
+- 상세의 시가·고가·저가·거래량은 시세 시각과 같은 날짜의 토스 일봉이 있을 때만 표시한다. 전일 대비는 시세 시각 이전의 가장 최근 일봉 종가로 계산하며, 데이터가 없으면 `-`로 표시한다. 토스 종목 정보에 없는 PER·PBR·EPS·거래대금은 표시하지 않는다.
 
 ### 3.3. 오류 매핑
 
@@ -92,7 +94,7 @@ OAuth2 **client_credentials** 방식.
 - `fetchTossStock(symbol)`: 종목 정보·현재가 조회.
 - `fetchTossCandles(symbol, interval)`: 봉 데이터(`1d`/`1w`/`1M`/`30m`) 조회.
 - 타입: `TossHolding`, `TossHoldingsData`, `TossStockData`, `TossCandle`, `CandleInterval`.
-- 사용 컴포넌트: `TossPage` + `KiwoomChart`(캔들스틱·MA5/20/120·거래량·봉 단위 선택), `RealtimePrice`, `WatchStopList`, `BrokerSummaryCards`, `HoldingsTable`, `AppShell`, `App.tsx`.
+- 사용 컴포넌트: `TossPage`, `KiwoomPage` + `KiwoomChart`(캔들스틱·MA5/20/120·거래량·봉 단위 선택), `RealtimePrice`, `WatchStopList`, `BrokerSummaryCards`, `HoldingsTable`, `AppShell`, `App.tsx`.
 
 ## 5. 사용 예정/가능 API (toss_api.json 기준)
 
