@@ -15,6 +15,7 @@ import time
 import websockets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 logger = logging.getLogger("kiwoom")
@@ -679,138 +680,99 @@ async def get_watchlist_summary():
         _summary_cache["timestamp"] = now
         return result
 
-    access_token = await get_access_token()
-    if not access_token:
-        return JSONResponse(
-            status_code=502,
-            content={"error": "키움 Access Token을 발급하지 못했습니다."},
-        )
-
     items = []
-    headers = {
-        "Content-Type": "application/json;charset=UTF-8",
-        "Authorization": f"Bearer {access_token}",
-    }
+    import toss_service
 
-    async with httpx.AsyncClient(timeout=15) as client:
-        for row in rows:
-            stock_code = row["stock_code"]
-            stock_name = row["stock_name"]
+    for row in rows:
+        stock_code = row["stock_code"]
+        stock_name = row["stock_name"]
 
-            try:
-                # 1. 현재가 조회 (ka10001)
-                info_res = await client.post(
-                    f"{KIWOOM_HOST}/api/dostk/stkinfo",
-                    headers={**headers, "api-id": "ka10001"},
-                    json={"stk_cd": stock_code},
-                )
-                info_data = info_res.json()
+        try:
+            quote = await asyncio.to_thread(toss_service.get_stock, stock_code)
+            candles = await asyncio.to_thread(toss_service.get_candles, stock_code, 65, "1d")
+            price = quote.get("price") if isinstance(quote, dict) else None
+            if not isinstance(price, dict) or not isinstance(candles, list):
+                raise ValueError("Invalid Toss quote response")
+            cur_prc_decimal = Decimal(str(price["lastPrice"]))
+            recent_chart = candles[-65:]
+            if not cur_prc_decimal.is_finite() or cur_prc_decimal <= 0 or cur_prc_decimal != cur_prc_decimal.to_integral_value() or not recent_chart:
+                raise ValueError("Invalid Toss quote response")
+            cur_prc = int(cur_prc_decimal)
 
-                # 토큰 만료 시 재발급
-                if info_data.get("return_code") in (8005, 8003, 3):
-                    access_token = await fetch_access_token()
-                    headers["Authorization"] = f"Bearer {access_token}"
-                    info_res = await client.post(
-                        f"{KIWOOM_HOST}/api/dostk/stkinfo",
-                        headers={**headers, "api-id": "ka10001"},
-                        json={"stk_cd": stock_code},
-                    )
-                    info_data = info_res.json()
+            highs = [Decimal(str(c["high"])) for c in recent_chart]
+            lows = [Decimal(str(c["low"])) for c in recent_chart]
+            if not all(value.is_finite() and value >= 0 for value in highs + lows):
+                raise ValueError("Invalid Toss candle response")
+            high_3m = int(max(highs))
+            low_values = [value for value in lows if value > 0]
+            if not low_values:
+                raise ValueError("Invalid Toss candle response")
+            low_3m = int(min(low_values))
 
-                cur_prc = abs(int(info_data.get("cur_prc", "0")))
-                change_rate = info_data.get("flu_rt", "0")
+            previous_close = Decimal(str(recent_chart[-2]["close"])) if len(recent_chart) > 1 else cur_prc_decimal
+            if not previous_close.is_finite() or previous_close < 0:
+                raise ValueError("Invalid Toss candle response")
+            change_rate = round(float((cur_prc_decimal - previous_close) / previous_close * 100), 2) if previous_close > 0 else 0
 
-                # 2. 일봉 차트 조회 (ka10081) - 3개월
-                today_str = datetime.today().strftime("%Y%m%d")
-                chart_res = await client.post(
-                    f"{KIWOOM_HOST}/api/dostk/chart",
-                    headers={**headers, "api-id": "ka10081"},
-                    json={"stk_cd": stock_code, "base_dt": today_str, "upd_stkpc_tp": "1"},
-                )
-                chart_data = chart_res.json()
-                chart_list = chart_data.get("stk_dt_pole_chart_qry", [])
+            with get_db() as conn:
+                trade_rows = conn.execute(
+                    """SELECT trade_type, quantity, amount
+                       FROM trades
+                       WHERE stock_code = ?
+                       ORDER BY trade_date ASC, id ASC""",
+                    (stock_code,),
+                ).fetchall()
 
-                # 최근 65영업일(약 3개월) 데이터만 사용
-                recent_chart = chart_list[:65] if len(chart_list) > 65 else chart_list
+            avg_buy_price, avg_sell_price, holding_qty, avg_holding_buy_price, sell_qty = calculate_open_position(trade_rows)
+            profit_rate = profit_amount = evaluation_amount = None
+            if avg_holding_buy_price and avg_holding_buy_price > 0:
+                profit_rate = round((cur_prc - avg_holding_buy_price) / avg_holding_buy_price * 100, 2)
+                profit_amount = (cur_prc - avg_holding_buy_price) * holding_qty
+                evaluation_amount = cur_prc * holding_qty
 
-                if recent_chart:
-                    high_3m = max(abs(int(c.get("high_pric", "0"))) for c in recent_chart)
-                    low_3m = min(abs(int(c.get("low_pric", "0"))) for c in recent_chart if int(c.get("low_pric", "0")) != 0)
-                else:
-                    high_3m = cur_prc
-                    low_3m = cur_prc
+            high_drop_rate = round((cur_prc - high_3m) / high_3m * 100, 2) if high_3m > 0 else None
+            low_rise_rate = round((cur_prc - low_3m) / low_3m * 100, 2) if low_3m > 0 else None
 
-                # 3. 매매 이력에서 현재 보유 포지션의 평균 매수가 계산
-                with get_db() as conn:
-                    trade_rows = conn.execute(
-                        """SELECT trade_type, quantity, amount
-                           FROM trades
-                           WHERE stock_code = ?
-                           ORDER BY trade_date ASC, id ASC""",
-                        (stock_code,),
-                    ).fetchall()
+            items.append({
+                "stock_code": stock_code,
+                "stock_name": stock_name,
+                "cur_prc": cur_prc,
+                "change_rate": str(change_rate),
+                "high_3m": high_3m,
+                "low_3m": low_3m,
+                "avg_buy_price": avg_buy_price,
+                "avg_sell_price": avg_sell_price,
+                "holding_qty": holding_qty,
+                "avg_holding_buy_price": avg_holding_buy_price,
+                "sell_qty": sell_qty,
+                "evaluation_amount": evaluation_amount,
+                "profit_rate": profit_rate,
+                "profit_amount": profit_amount,
+                "high_drop_rate": high_drop_rate,
+                "low_rise_rate": low_rise_rate,
+            })
+        except (HTTPException, KeyError, TypeError, ValueError, InvalidOperation) as error:
+            logger.error("Toss watchlist summary error for %s: %s", stock_code, error)
+            items.append({
+                "stock_code": stock_code,
+                "stock_name": stock_name,
+                "cur_prc": 0,
+                "change_rate": "0",
+                "high_3m": 0,
+                "low_3m": 0,
+                "avg_buy_price": None,
+                "avg_sell_price": None,
+                "holding_qty": 0,
+                "avg_holding_buy_price": None,
+                "sell_qty": 0,
+                "evaluation_amount": None,
+                "profit_rate": None,
+                "profit_amount": None,
+                "high_drop_rate": None,
+                "low_rise_rate": None,
+            })
 
-                avg_buy_price, avg_sell_price, holding_qty, avg_holding_buy_price, sell_qty = calculate_open_position(trade_rows)
-
-                # 4. 비율 계산
-                profit_rate = None
-                profit_amount = None
-                evaluation_amount = None
-                if avg_holding_buy_price and avg_holding_buy_price > 0:
-                    profit_rate = round((cur_prc - avg_holding_buy_price) / avg_holding_buy_price * 100, 2)
-                    profit_amount = (cur_prc - avg_holding_buy_price) * holding_qty
-                    evaluation_amount = cur_prc * holding_qty
-
-                high_drop_rate = None
-                if high_3m and high_3m > 0:
-                    high_drop_rate = round((cur_prc - high_3m) / high_3m * 100, 2)
-
-                low_rise_rate = None
-                if low_3m and low_3m > 0:
-                    low_rise_rate = round((cur_prc - low_3m) / low_3m * 100, 2)
-
-                items.append({
-                    "stock_code": stock_code,
-                    "stock_name": stock_name,
-                    "cur_prc": cur_prc,
-                    "change_rate": change_rate,
-                    "high_3m": high_3m,
-                    "low_3m": low_3m,
-                    "avg_buy_price": avg_buy_price,
-                    "avg_sell_price": avg_sell_price,
-                    "holding_qty": holding_qty,
-                    "avg_holding_buy_price": avg_holding_buy_price,
-                    "sell_qty": sell_qty,
-                    "evaluation_amount": evaluation_amount,
-                    "profit_rate": profit_rate,
-                    "profit_amount": profit_amount,
-                    "high_drop_rate": high_drop_rate,
-                    "low_rise_rate": low_rise_rate,
-                })
-
-            except Exception as e:
-                logger.error(f"Watchlist summary error for {stock_code}: {e}")
-                items.append({
-                    "stock_code": stock_code,
-                    "stock_name": stock_name,
-                    "cur_prc": 0,
-                    "change_rate": "0",
-                    "high_3m": 0,
-                    "low_3m": 0,
-                    "avg_buy_price": None,
-                    "avg_sell_price": None,
-                    "holding_qty": 0,
-                    "avg_holding_buy_price": None,
-                    "sell_qty": 0,
-                    "evaluation_amount": None,
-                    "profit_rate": None,
-                    "profit_amount": None,
-                    "high_drop_rate": None,
-                    "low_rise_rate": None,
-                })
-
-            # Rate Limit 대응: 종목 간 0.3초 딜레이
-            await asyncio.sleep(0.3)
+        await asyncio.sleep(0.3)
 
     result = {"items": items}
     _summary_cache["data"] = result

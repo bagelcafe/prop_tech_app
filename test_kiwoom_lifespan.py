@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import kiwoom_fastapi.main as kiwoom
@@ -180,17 +181,46 @@ class KiwoomLifespanTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await kiwoom._fetch_current_price(Mock(), "005930"), 75200)
         namu_price.assert_called_once_with("005930")
 
-    async def test_watchlist_upstream_auth_failure_is_not_app_session_401(self):
-        with patch.object(kiwoom, "get_access_token", new_callable=AsyncMock, return_value=""):
-            with sqlite3.connect(self.db_path) as connection:
-                connection.execute("CREATE TABLE watchlist (stock_code TEXT, stock_name TEXT, added_at TEXT)")
-                connection.execute(
-                    "INSERT INTO watchlist (stock_code, stock_name, added_at) VALUES (?, ?, ?)",
-                    ("005930", "삼성전자", "2026-12-29 00:00:00"),
-                )
-            response = await kiwoom.get_watchlist_summary()
-            self.assertEqual(response.status_code, 502)
-            self.assertNotIn("pt_session", str(response.body))
+    async def test_watchlist_summary_uses_toss_quotes(self):
+        kiwoom._summary_cache = {"data": None, "timestamp": 0.0}
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute("CREATE TABLE watchlist (stock_code TEXT, stock_name TEXT, added_at TEXT)")
+            connection.execute("CREATE TABLE trades (id INTEGER, trade_type TEXT, quantity INTEGER, amount INTEGER, stock_code TEXT, trade_date TEXT)")
+            connection.execute(
+                "INSERT INTO watchlist (stock_code, stock_name, added_at) VALUES (?, ?, ?)",
+                ("005930", "삼성전자", "2026-12-29 00:00:00"),
+            )
+            connection.execute(
+                "INSERT INTO trades VALUES (?, ?, ?, ?, ?, ?)",
+                (1, "매수", 2, 140000, "005930", "2026-12-01"),
+            )
+        with patch("toss_service.get_stock", return_value={
+            "stock": {"symbol": "005930"},
+            "price": {"lastPrice": "75000"},
+        }), patch("toss_service.get_candles", return_value=[
+            {"date": "2026-12-26", "open": "70000", "high": "71000", "low": "69000", "close": "70000"},
+            {"date": "2026-12-29", "open": "70000", "high": "76000", "low": "70000", "close": "75000"},
+        ]) as candles, patch.object(kiwoom, "get_access_token", side_effect=AssertionError("Kiwoom must not be called")):
+            result = await kiwoom.get_watchlist_summary()
+        item = result["items"][0]
+        self.assertEqual(item["cur_prc"], 75000)
+        self.assertEqual(item["change_rate"], "7.14")
+        self.assertEqual((item["high_3m"], item["low_3m"]), (76000, 69000))
+        self.assertEqual((item["holding_qty"], item["profit_amount"]), (2, 10000))
+        candles.assert_called_once_with("005930", 65, "1d")
+
+    async def test_watchlist_toss_failure_keeps_other_items_visible(self):
+        kiwoom._summary_cache = {"data": None, "timestamp": 0.0}
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute("CREATE TABLE watchlist (stock_code TEXT, stock_name TEXT, added_at TEXT)")
+            connection.execute(
+                "INSERT INTO watchlist (stock_code, stock_name, added_at) VALUES (?, ?, ?)",
+                ("005930", "삼성전자", "2026-12-29 00:00:00"),
+            )
+        with patch("toss_service.get_stock", side_effect=HTTPException(status_code=502, detail="unavailable")):
+            result = await kiwoom.get_watchlist_summary()
+        self.assertEqual(result["items"][0]["stock_code"], "005930")
+        self.assertEqual(result["items"][0]["cur_prc"], 0)
 
 
 class AssetLifecycleIntegrationTests(unittest.TestCase):
