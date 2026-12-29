@@ -17,9 +17,9 @@
 | 계층 | 역할 | 데이터 출처 |
 |------|------|------------|
 | **보유 종목 (정적)** | 각 증권사의 보유 종목·수량·매수평균가 | **사용자 수동 입력 → `trades.db`의 `holdings` 테이블** |
-| **현재가 (동적)** | 종목별 실시간 현재가 | **키움 `ka10001` API** (국내 상장 종목은 증권사 무관하게 동일 시세) |
+| **현재가 (동적)** | 종목별 실시간 현재가 | **나무 현재가 API** (국내 상장 종목은 증권사 무관하게 동일 시세) |
 
-> 핵심: 현재가는 증권사와 무관하게 시장 가격이 동일하므로 키움 API 하나로 전 종목 현재가를 조회할 수 있다. 증권사별 구분은 "어느 증권사 계좌에서 몇 주 보유 중인가"라는 **보유 정보**에만 적용된다.
+> 핵심: 현재가는 증권사와 무관하게 시장 가격이 동일하므로 나무 API 하나로 전 종목 현재가를 조회할 수 있다. 증권사별 구분은 "어느 증권사 계좌에서 몇 주 보유 중인가"라는 **보유 정보**에만 적용된다.
 
 ### 2.1. 저장 위치
 기존 `DB_PATH = os.path.join(DATA_DIR, "trades.db")`를 그대로 사용한다. `init_db()`에 신규 테이블 생성 구문을 추가한다. Docker 볼륨(`data/`)에 포함되므로 컨테이너 재시작에도 보존된다.
@@ -71,7 +71,7 @@
 | 2 | 종목명 | `stock_name` | 보유내역 |
 | 3 | 수량 | `quantity` | 보유내역 |
 | 4 | 매수가 | `avg_buy_price` | 매수 가중평균가 |
-| 5 | 현재가 | `cur_prc` | 키움 `ka10001` |
+| 5 | 현재가 | `cur_prc` | 나무 `/krstock/quote/v1/currentPrice` |
 | 6 | 평가금액 | `eval_amount` | `cur_prc × quantity` |
 | 7 | 평가손익 | `profit_amount` | `(cur_prc - avg_buy_price) × quantity` |
 | 8 | 수익률 | `profit_rate` | `(cur_prc - avg_buy_price) / avg_buy_price × 100` |
@@ -131,7 +131,7 @@ BROKERS = {
 > - `init_db()` — 여기에 `holdings`, `asset_snapshots` CREATE 구문 추가
 > - `get_db()` — SQLite 커넥션 (row_factory=Row)
 > - `get_access_token()` / `fetch_access_token()` — 토큰 발급·만료 재발급
-> - `ka10001` 호출 패턴 (`POST {KIWOOM_HOST}/api/dostk/stkinfo`, body `{stk_cd}`) → 현재가(`cur_prc`, 필드 `"10"` 등) 조회 함수 `_fetch_current_price(code)`로 추출
+> - 나무 현재가 호출 패턴 (`POST /krstock/quote/v1/currentPrice`, `Input_0={iem_cd, market_cd:"KRX"}`) → `Output_0.stck_prpr`를 정수로 검증한 뒤 `_fetch_current_price(code)`가 5분 캐시
 > - `@app.on_event("startup")` — 여기서 `asyncio.create_task(snapshot_scheduler())` 등록
 
 ### 6.1. 보유 종목 CRUD
@@ -151,7 +151,7 @@ BROKERS = {
 
 #### 처리 로직
 1. `holdings` 테이블에서 전 종목 조회 (증권사 그룹)
-2. 고유 종목코드 집합에 대해 `ka10001`로 현재가 일괄 조회 (종목 간 0.3초 딜레이, 5분 메모리 캐시)
+2. 고유 종목코드 집합에 대해 나무 현재가 API로 조회 (5분 메모리 캐시, 호출 래퍼의 유량 제한 적용)
 3. 종목별 파생지표 계산 → `eval_amount`, `profit_amount`, `profit_rate`
 4. 증권사별 합계 + 전체 합계 계산
 
@@ -214,7 +214,7 @@ BROKERS = {
 
 #### 동작
 - **기록 시각**: 평일(월~금) **장 마감 직후 15:40 KST**에 1회 실행.
-- **대상**: `holdings`의 전 종목 현재가를 `ka10001`로 조회 → 증권사별 `eval_amount`, `buy_amount` 계산 → `asset_snapshots`에 `(snapshot_date, broker)` upsert.
+- **대상**: `holdings`의 전 종목 현재가를 나무 현재가 API로 조회 → 증권사별 `eval_amount`, `buy_amount` 계산 → `asset_snapshots`에 `(snapshot_date, broker)` upsert.
 - **중복 방지**: 이미 당일 스냅샷이 있으면 덮어쓰기(최신값 반영). 서버 재시작 시, 오늘이 평일이고 15:40을 지났는데 당일 스냅샷이 없으면 **즉시 1회 보정 기록**(누락 방지).
 - 공휴일은 1차 구현에서 제외(주말만 스킵). 공휴일에 기록되어도 추이 그래프에 큰 영향 없음. 추후 휴장일 캘린더 연동으로 개선 가능.
 
@@ -351,7 +351,7 @@ pages/AssetsPage.tsx
 | 단계 | 내용 |
 |------|------|
 | 1 | DB 스키마(`holdings`, `asset_snapshots`) + holdings CRUD API |
-| 2 | `ka10001` 현재가 캐시 유틸 + `/assets/summary` 구현 |
+| 2 | 나무 현재가 캐시 유틸 + `/assets/summary` 구현 |
 | 3 | `/assets/trend` 구현 + 장 마감 후 스냅샷 스케줄러(§6.4) |
 | 4 | 타입/API 함수 + AppShell 메뉴 + 라우트 |
 | 5 | AssetsPage + 요약 카드 + 보유 테이블 |
@@ -361,5 +361,5 @@ pages/AssetsPage.tsx
 ## 10. 확정 사항
 
 1. **보유 데이터 입력 방식**: 화면에서 **수동 입력**. 저장은 **SQLite `trades.db`의 `holdings` 테이블** (CSV 파일 미사용).
-2. **현재가 소스**: 전 종목 현재가를 **키움 `ka10001` API**로 조회. (국내 상장 종목 기준, 해외주식은 범위 외)
+2. **현재가 소스**: 전 종목 현재가를 **나무 `/krstock/quote/v1/currentPrice` API**로 조회. (국내 상장 종목 기준, 해외주식은 범위 외)
 3. **스냅샷 시점**: 일별 추이는 **장 마감 후 스케줄러(평일 15:40 KST)로 1회 기록** (§6.4). 서버 기동 시 당일 누락분 보정.

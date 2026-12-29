@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -171,6 +171,26 @@ class KiwoomLifespanTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.stopped.is_set())
         self.assertIsNone(kiwoom.app.state.snapshot_task)
         self.assertFalse(kiwoom.app.state.lifecycle_active)
+
+    async def test_current_price_uses_namu_and_reuses_cache(self):
+        kiwoom._price_cache.clear()
+        namu_price = Mock(return_value=75200)
+        with patch("namu_service.fetch_current_price", namu_price):
+            self.assertEqual(await kiwoom._fetch_current_price(Mock(), "005930"), 75200)
+            self.assertEqual(await kiwoom._fetch_current_price(Mock(), "005930"), 75200)
+        namu_price.assert_called_once_with("005930")
+
+    async def test_watchlist_upstream_auth_failure_is_not_app_session_401(self):
+        with patch.object(kiwoom, "get_access_token", new_callable=AsyncMock, return_value=""):
+            with sqlite3.connect(self.db_path) as connection:
+                connection.execute("CREATE TABLE watchlist (stock_code TEXT, stock_name TEXT, added_at TEXT)")
+                connection.execute(
+                    "INSERT INTO watchlist (stock_code, stock_name, added_at) VALUES (?, ?, ?)",
+                    ("005930", "삼성전자", "2026-12-29 00:00:00"),
+                )
+            response = await kiwoom.get_watchlist_summary()
+            self.assertEqual(response.status_code, 502)
+            self.assertNotIn("pt_session", str(response.body))
 
 
 class AssetLifecycleIntegrationTests(unittest.TestCase):

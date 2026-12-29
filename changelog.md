@@ -4,6 +4,58 @@
 
 형식: `## YYYY-MM-DD` 아래에 Added / Changed / Fixed / Docs 로 구분.
 
+## 2026-12-29
+
+### Fixed (관리자 로그인 직후 다시 로그인 화면으로 돌아가는 현상)
+- `kiwoom_fastapi/main.py`: 키움 증권사 토큰·WebSocket 인증 실패를 관리자 세션 `401`이 아닌 업스트림 오류 `502`로 반환하도록 정리했다. 관심종목 요약의 키움 인증 실패가 로그인 세션 만료로 오인되던 문제를 해결한다.
+- `frontend/src/auth.tsx`: 모든 `401`에서 로그아웃하지 않고 관리자 인증 미들웨어가 반환한 `"로그인이 필요합니다."` 응답일 때만 로그인 화면으로 전환한다. 증권사 API 오류 응답은 현재 화면의 세션을 끊지 않는다.
+- `test_kiwoom_lifespan.py`: 관심종목 요약의 키움 토큰 실패가 `502`로 유지되고 `401`을 흉내 내지 않는 회귀 테스트를 추가했다.
+
+### Changed (국내종목 현재가 소스를 나무증권으로 전환)
+- `namu_service.py`: 공식 나무 현재가 API(`/krstock/quote/v1/currentPrice`, `market_cd=KRX`)와 `Output_0.stck_prpr` 검증을 추가했다. 계좌 종목뿐 아니라 다른 증권사 보유 종목도 동일 시세로 조회한다.
+- `kiwoom_fastapi/main.py`: 자산 요약·가격 일괄조회·스냅샷이 키움 `ka10001` 대신 나무 현재가 API를 사용하도록 전환하고, 동기 REST 호출은 `asyncio.to_thread()`로 분리했다. 기존 5분 캐시와 실패 시 `0`/`null` 동작은 유지한다.
+- `test_namu_service.py`: 나무 현재가 요청 본문, 응답 파싱, 비정상 가격·종목코드 거부 회귀 테스트를 추가했다. `NAMU_OPENAPI_DESIGN.md`, `ASSET_DASHBOARD_DESIGN.md`의 시세 소스와 API 명세를 갱신했다.
+
+## 2026-12-19
+
+### Fixed (나무 매매이력: 체결일 오기록 수정 + 미결제 체결 보완)
+- 원인: 나무 종합거래내역의 `trd_dt`·`ral_trd_dt`·`rgs_dt`는 모두 결제일(T+2)인데 체결일로 저장해 왔다. 또 결제 전 체결은 종합거래내역에 없어서, 보유잔고(14주)와 매매이력(10주)이 맞지 않았다(알지노믹스: 12/15 10주가 12/17로 기록, 12/17 1주·12/18 3주 누락).
+- `trade_sync.py`: `convert_namu()`가 결제일을 체결일로 환산한다(중복 방지 키는 기존과 같음). `KR_MARKET_HOLIDAYS`에 2023~2025년을 추가했다(명절 전후 표본 9건을 체결 조회 API로 검증).
+- `trade_sync.py`: 기존 나무 확정 건의 `trade_date`를 1회 환산하는 `migrate_namu_trade_dates()`를 추가했다. 신규 `app_migrations` 마커로 멱등하며, 수동 입력·토스 행은 바꾸지 않는다.
+- `trade_sync.py`: 주식일별주문체결조회(`/krstock/inquiry/v1/dailyOrderExecution`, 조회 전용)로 결제되지 않은 체결일의 체결을 `나무 API (미결제)` 임시 건으로 적재한다. 확정 건 수량은 빼고, 결제되면 자동으로 대체된다. 체결 조회가 실패해도 확정 건 동기화는 계속한다. 응답에 `namu.unsettled` / `namu.unsettled_error`를 추가했다.
+- 프론트 `frontend/src/api/index.ts`, `BrokerHoldingsList.tsx`: 동기화 응답의 `unsettled`/`unsettled_error`를 반영한다. 미결제 임시 건이 바뀌어도 매매이력을 다시 불러오고, 체결 조회 실패를 오류 목록에 표시한다.
+- `test_trade_sync.py`: 날짜 환산, 미결제 일자 계산, 확정 수량 차감, 임시 건 대체·유지, 마이그레이션 멱등 테스트를 추가했다. 기존 픽스처는 결제일 기준으로 고쳤다. `NAMU_OPENAPI_DESIGN.md`의 실측 사항과 §10을 갱신했다.
+
+### Fixed (나무 잔고 동기화 "응답 형식 오류" 502)
+- `namu_service.py` `aggregate_items()`: 나무 잔고 응답에 잔고수량 0·미결제수량만 남은 행이 종목코드·종목명 빈 값으로 포함돼(2026-12-14부터 실측) 코드 검증에서 전체 동기화가 `502 잔고 응답 형식이 올바르지 않습니다`로 실패하던 문제 수정. 수량 0 행은 코드·이름·단가 검증 전에 건너뛴다(수량 형식 오류·수량>0인 빈 코드 행은 기존대로 거부).
+- `test_namu_service.py`: 빈 코드 수량 0 행 스킵 및 동기화 성공 회귀 테스트 추가. `NAMU_OPENAPI_DESIGN.md` 실측 주의사항·검증 규칙 갱신.
+
+## 2026-12-11
+
+### Changed (나무 발급 이력에 서버 식별 표식 추가)
+- `namu_service.py`, `frontend/src/pages/NamuTokenHistoryPage.tsx`: 이 서버의 신규 발급 이력에 `127.0.0.1` 식별 표식을 기록하고 기존 기록도 동일한 출처로 표시한다. 실제 공인 IP가 아닌 표식임을 명시하고 외부 발급은 추적하지 않는다.
+- `test_namu_service.py`, `NAMU_OPENAPI_DESIGN.md`: 기존 JSON 호환성과 표식 저장을 검증하고 기록 범위를 설명한다.
+
+### Added (나무 접근토큰 발급 이력 및 토스 거래대금 API 분석)
+- `namu_service.py`, 프론트 사이드바·이력 화면: 이 서버에서 성공한 나무 토큰 발급 시각·계기를 `APP_DATA_DIR/namu_token_history.json`에 기록하고 인증된 메뉴에서 조회한다. 과거·외부 발급과 공인 IP는 확인할 수 없어 표시하지 않는다. 토큰·비밀값은 기록하지 않는다.
+- `test_namu_service.py`: 발급·캐시·무효 토큰·파일 오류·인증 보호를 검증한다. `NAMU_OPENAPI_DESIGN.md` 및 `TOSS_OPENAPI_DESIGN.md`에 이력 범위와 토스 거래대금 랭킹 명세·제약을 기록한다.
+
+### Added (보유종목 30분봉 120선 하회 리스트 추가)
+- `kiwoom_fastapi/main.py`: `evaluate_below_30m_ma120()` 추가 및 `/kiwoom/api/screener/above-ma120` 확장 — 보유종목(`is_holding=True`)은 일봉 120선 여부와 무관하게 `ka10080`(30분봉)까지 조회해 30분봉 120선 하회 목록(`holdings_below_30m`)을 함께 반환(단일 스캔·캐시 공유, 관심전용 종목은 기존처럼 일봉 탈락 시 30분봉 생략).
+- 프론트: `frontend/src/types/index.ts`, `frontend/src/components/AboveMa120List.tsx` — 공통 `ScreenerPanel`로 리팩터링하고 하단에 **보유종목 30분봉 120선 하회 종목** 리스트 추가(전체/토스/나무/미래 증권사 필터, 30분봉·일봉 이격률 정렬, 행 클릭 시 상단 차트·실시간 시세 이동).
+- 테스트: `test_ma120_screener.py`에 30분봉 하회 판별 및 보유종목 30분봉 강제 평가 테스트 추가.
+
+### Added (보유·관심종목 일봉 120일선 & 30분봉 120선 상회 종목 스크리너)
+- `kiwoom_fastapi/main.py`: `GET /kiwoom/api/screener/above-ma120`(`?refresh=true`) 추가. DB `holdings`+`watchlist`의 중복 제거된 국내 6자리 종목을 수집(`collect_db_candidates`)해 키움 `ka10081`(일봉) 120일선 상회 종목만 `ka10080`(30분봉, 필요 시 `cont-yn` 연속조회) 120선을 추가 평가(`evaluate_above_ma120`). 5분 캐시 및 동시 요청 잠금 적용.
+- 프론트: `frontend/src/types/index.ts`(`Ma120ScreenerItem`, `Ma120ScreenerResponse`), `frontend/src/api/index.ts`(`fetchAboveMa120`), `frontend/src/components/AboveMa120List.tsx` 신규(전체/보유/관심 필터, 컬럼 정렬, 괴리율 표시, 새로고침), `frontend/src/pages/TossPage.tsx` 하단에 배치해 행 클릭 시 해당 종목 차트·실시간 시세로 바로 이동.
+- 테스트: `test_ma120_screener.py` 신규(순수 계산·후보 병합·연속조회·일봉 탈락 시 30분봉 생략·캐시/강제새로고침 mock 테스트).
+
+### Changed (토스주식 차트를 키움주식 캔들 차트 구조로 통일)
+- `frontend/src/components/KiwoomChart.tsx`: 키움 일봉(`ChartCandle[]`)과 토스 캔들(`TossCandle[]`)을 모두 처리할 수 있도록 확장. `interval`(`1d`/`1w`/`1M`/`30m`)·`onIntervalChange` 봉 단위 토글(일봉/주봉/월봉/30분봉), `currency`(KRW/USD 포맷·소수 이동평균), 다크/라이트 테마 대응 툴팁·캔들 색상, `embedded` 모드, `loading`/`error` 상태를 지원하고 X축 키를 고유 날짜/시각으로 분리해 주봉·월봉·30분봉 좌표 매칭을 보정.
+- `frontend/src/pages/TossPage.tsx`: 기존 `StockPriceChart`(종가 선 + 볼린저밴드)를 제거하고 `KiwoomChart`(캔들스틱 + MA5/MA20/MA120 + 최고/최저 주석 + 거래량 + 일/주/월/30분봉 선택)로 교체. 국내 6자리 종목 조회 시 DB 매매이력(B/S 마커) 및 보유 평균단가선(`avgLines`)도 함께 표시하며, `RealtimePrice`에는 전일 대비 계산용 일봉 데이터를 별도 전달.
+- `frontend/src/components/StockPriceChart.tsx`: 미사용으로 삭제.
+- Docs: `TOSS_OPENAPI_DESIGN.md` §4 갱신.
+
 ## 2026-12-09
 
 ### Fixed (보안: API 전체 무인증 — 계좌 정보 노출·감시봇 원격 제어 가능)

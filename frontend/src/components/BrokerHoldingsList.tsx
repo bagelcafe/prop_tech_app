@@ -150,6 +150,7 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
 
     // ④ 체결내역 → 매매이력 증분 동기화 (서버 5분 쓰로틀)
     let tradesInserted = 0
+    let tradesChanged = 0 // 확정 신규 + 나무 미결제 임시 건(매 동기화 재적재) → 매매이력 재조회 판단
     try {
       const trades = await syncBrokerTrades()
       if (generation.current !== gen) return
@@ -158,7 +159,13 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
         const r = trades[key]
         if (!r) continue
         if ('error' in r) tradeErrors.push(`${label} 매매이력 동기화 실패 (${r.error})`)
-        else if (!trades.cached) tradesInserted += r.inserted
+        else {
+          if (r.unsettled_error) tradeErrors.push(`${label} 미결제 체결 조회 실패 (${r.unsettled_error})`)
+          if (!trades.cached) {
+            tradesInserted += r.inserted
+            tradesChanged += r.inserted + (r.unsettled ?? 0)
+          }
+        }
       }
       setErrors((prev) => [...prev, ...tradeErrors])
       setTradeLabel(`매매이력 ${trades.synced_at.slice(11, 16)}${tradesInserted ? ` +${tradesInserted}건` : ''}`)
@@ -166,7 +173,7 @@ export default function BrokerHoldingsList({ onStockClick, onRowsLoaded, selecte
       setErrors((prev) => [...prev, `매매이력 동기화 실패 (${e instanceof Error ? e.message : ''})`])
     }
     setSyncing(false)
-    if (watchlistRemoved || tradesInserted) onSynced?.({ watchlistRemoved, tradesInserted })
+    if (watchlistRemoved || tradesChanged) onSynced?.({ watchlistRemoved, tradesInserted: tradesChanged })
   }, [readDb, loadPrices, onSynced])
 
   useEffect(() => { void load() }, [load])

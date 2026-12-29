@@ -19,6 +19,7 @@ import ExpandLessIcon from '@mui/icons-material/ExpandLess'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import LockIcon from '@mui/icons-material/Lock'
 import LogoutIcon from '@mui/icons-material/Logout'
+import HistoryIcon from '@mui/icons-material/History'
 import { fetchVisitors } from '../api'
 import { useAuth } from '../auth'
 
@@ -175,6 +176,14 @@ export default function AppShell({ children }: Props) {
                 <ShowChartIcon />
               </ListItemIcon>
               <ListItemText primary="토스주식" primaryTypographyProps={{ fontSize: '0.875rem', fontWeight: pathname === '/toss' ? 600 : 400 }} />
+            </ListItemButton>
+          </ListItem>
+          <ListItem disablePadding>
+            <ListItemButton selected={pathname === '/namu/token-history'} onClick={() => handleNavClick('/namu/token-history')}>
+              <ListItemIcon sx={{ minWidth: 36, color: pathname === '/namu/token-history' ? 'primary.main' : 'text.secondary' }}>
+                <HistoryIcon />
+              </ListItemIcon>
+              <ListItemText primary="나무 토큰 발급 이력" primaryTypographyProps={{ fontSize: '0.875rem', fontWeight: pathname === '/namu/token-history' ? 600 : 400 }} />
             </ListItemButton>
           </ListItem>
           </>)}

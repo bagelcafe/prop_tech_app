@@ -1,24 +1,25 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   Alert, Box, Button, Chip, CircularProgress, Container, Divider, Grid,
-  Autocomplete, Paper, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography,
+  Autocomplete, Paper, Stack, TextField, Typography,
 } from '@mui/material'
 import SearchIcon from '@mui/icons-material/Search'
 import RefreshIcon from '@mui/icons-material/Refresh'
-import { fetchTossCandles, fetchTossStock, fetchTossWatchlist, searchTossStocks } from '../api'
+import {
+  fetchHoldings, fetchTossCandles, fetchTossStock, fetchTossWatchlist, fetchTrades, searchTossStocks,
+} from '../api'
 import type { CandleInterval, TossCandle, TossSearchItem, TossStockData } from '../api'
-import StockPriceChart from '../components/StockPriceChart'
+import type { Holding, Trade } from '../types'
+import KiwoomChart from '../components/KiwoomChart'
+import type { AvgPriceLine } from '../components/KiwoomChart'
+import { HOLDING_BROKER_COLORS, HOLDING_BROKER_LABELS } from '../components/BrokerHoldingsList'
+import type { HoldingBroker } from '../components/BrokerHoldingsList'
 import RealtimePrice from '../components/RealtimePrice'
 import WatchStopList from '../components/WatchStopList'
+import AboveMa120List from '../components/AboveMa120List'
 
 const FALLBACK_SYMBOL = '053800'   // 감시 리스트 조회 실패 시 폴백(안랩)
-const INTERVALS: { value: CandleInterval; label: string }[] = [
-  { value: '30m', label: '30분봉' },
-  { value: '1d', label: '일봉' },
-  { value: '1w', label: '주봉' },
-  { value: '1M', label: '월봉' },
-]
 
 function formatNumber(value: string) {
   const number = Number(value)
@@ -31,6 +32,9 @@ export default function TossPage() {
   const [searching, setSearching] = useState(false)
   const [data, setData] = useState<TossStockData | null>(null)
   const [candles, setCandles] = useState<TossCandle[]>([])
+  const [dailyCandles, setDailyCandles] = useState<TossCandle[]>([])
+  const [trades, setTrades] = useState<Trade[]>([])
+  const [holdings, setHoldings] = useState<Holding[]>([])
   const [interval, setInterval] = useState<CandleInterval>('1d')
   const [chartError, setChartError] = useState('')
   const [chartLoading, setChartLoading] = useState(false)
@@ -43,12 +47,28 @@ export default function TossPage() {
     setChartError('')
     setData(null)
     setCandles([])
+    setDailyCandles([])
+    setTrades([])
+    const isKrCode = /^\d{6}$/.test(code)
     try {
-      const [stock, chart] = await Promise.allSettled([fetchTossStock(code), fetchTossCandles(code, iv)])
+      const [stock, chart, daily, tradeRes, holdingRes] = await Promise.allSettled([
+        fetchTossStock(code),
+        fetchTossCandles(code, iv),
+        iv === '1d' ? Promise.resolve<TossCandle[]>([]) : fetchTossCandles(code, '1d'),
+        isKrCode ? fetchTrades(code) : Promise.resolve<Trade[]>([]),
+        isKrCode ? fetchHoldings() : Promise.resolve<{ items: Holding[] }>({ items: [] }),
+      ])
       if (stock.status === 'rejected') throw stock.reason
       setData(stock.value)
-      if (chart.status === 'fulfilled') setCandles(chart.value)
-      else setChartError(chart.reason instanceof Error ? chart.reason.message : '차트 조회에 실패했습니다.')
+      if (chart.status === 'fulfilled') {
+        setCandles(chart.value)
+        if (iv === '1d') setDailyCandles(chart.value)
+      } else {
+        setChartError(chart.reason instanceof Error ? chart.reason.message : '차트 조회에 실패했습니다.')
+      }
+      if (iv !== '1d' && daily.status === 'fulfilled') setDailyCandles(daily.value)
+      if (tradeRes.status === 'fulfilled') setTrades(tradeRes.value)
+      if (holdingRes.status === 'fulfilled') setHoldings(holdingRes.value.items)
     } catch (err) {
       setError(err instanceof Error ? err.message : '종목 조회에 실패했습니다.')
     } finally {
@@ -63,6 +83,7 @@ export default function TossPage() {
     try {
       const chart = await fetchTossCandles(code, iv)
       setCandles(chart)
+      if (iv === '1d') setDailyCandles(chart)
     } catch (err) {
       setChartError(err instanceof Error ? err.message : '차트 조회에 실패했습니다.')
     } finally {
@@ -70,8 +91,8 @@ export default function TossPage() {
     }
   }
 
-  function handleIntervalChange(_: unknown, next: CandleInterval | null) {
-    if (!next || next === interval) return
+  function handleIntervalChange(next: CandleInterval) {
+    if (next === interval) return
     setInterval(next)
     if (data) void reloadChart(data.stock.symbol, next)
   }
@@ -134,6 +155,18 @@ export default function TossPage() {
     }
     void loadStock(code)
   }
+
+  const avgLines: AvgPriceLine[] = useMemo(() => {
+    const symbol = data?.stock.symbol
+    if (!symbol) return []
+    return holdings
+      .filter((h) => h.stock_code === symbol && h.avg_buy_price > 0 && (h.broker === 'namuh' || h.broker === 'toss'))
+      .map((h) => ({
+        label: HOLDING_BROKER_LABELS[h.broker as HoldingBroker],
+        price: h.avg_buy_price,
+        color: HOLDING_BROKER_COLORS[h.broker as HoldingBroker],
+      }))
+  }, [holdings, data?.stock.symbol])
 
   const details = data ? [
     ['시장', data.stock.market],
@@ -215,26 +248,33 @@ export default function TossPage() {
             </Grid>
             <Divider sx={{ my: 3 }} />
             <Typography variant="subtitle1" fontWeight={700} sx={{ mb: 2 }}>실시간 시세 (웹소켓)</Typography>
-            <RealtimePrice symbol={data.stock.symbol} currency={data.stock.currency} candles={candles} />
+            <RealtimePrice symbol={data.stock.symbol} currency={data.stock.currency} candles={dailyCandles.length ? dailyCandles : candles} />
             <Divider sx={{ my: 3 }} />
-            <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" alignItems={{ xs: 'flex-start', sm: 'center' }} spacing={1} sx={{ mb: 2 }}>
-              <Typography variant="subtitle1" fontWeight={700}>차트 (5/20/60 이동평균 · 볼린저밴드)</Typography>
-              <ToggleButtonGroup size="small" exclusive value={interval} onChange={handleIntervalChange} aria-label="봉 단위 선택">
-                {INTERVALS.map((iv) => (
-                  <ToggleButton key={iv.value} value={iv.value} aria-label={iv.label}>{iv.label}</ToggleButton>
-                ))}
-              </ToggleButtonGroup>
-            </Stack>
-            {chartError && <Alert severity="warning">{chartError}</Alert>}
-            {!chartError && (
-              chartLoading
-                ? <Box sx={{ py: 6, display: 'flex', justifyContent: 'center' }}><CircularProgress size={24} aria-label="차트 조회 중" /></Box>
-                : <StockPriceChart candles={candles} currency={data.stock.currency} />
-            )}
+            <KiwoomChart
+              candles={candles}
+              currency={data.stock.currency}
+              stockName={data.stock.name}
+              interval={interval}
+              onIntervalChange={handleIntervalChange}
+              loading={chartLoading}
+              error={chartError}
+              trades={trades}
+              avgLines={avgLines}
+              embedded
+            />
           </Paper>
         )}
 
         <WatchStopList />
+
+        <AboveMa120List
+          selectedCode={data?.stock.symbol}
+          onStockClick={(code, name) => {
+            setInput(name)
+            void loadStock(code)
+            window.scrollTo({ top: 0, behavior: 'smooth' })
+          }}
+        />
       </Stack>
     </Container>
   )

@@ -2,7 +2,7 @@ import type {
   RegionOption, TradeItem, StatsData,
   StockSearchResult, StockData, TokenStatus,
   Trade, TradeInput, TradeUpdateInput, WatchlistItem, KiwoomCondition, ConditionSearchItem,
-  Holding, AssetSummary, AssetTrendPoint, HoldingInput,
+  Holding, AssetSummary, AssetTrendPoint, HoldingInput, Ma120ScreenerResponse,
 } from '../types'
 
 // ── Real Estate APIs ─────────────────────────────────────────────────────────
@@ -46,6 +46,20 @@ export async function fetchVisitors(): Promise<{ today_visitors: number; total_v
   const res = await fetch('/api/visitors')
   if (!res.ok) throw new Error(`Visitors fetch failed: ${res.status}`)
   return res.json()
+}
+
+export interface NamuTokenHistoryItem {
+  issued_at: string
+  reason: 'initial' | 'expired' | 'invalidated'
+  ip: string | null
+  origin?: '127.0.0.1'
+}
+
+export async function fetchNamuTokenHistory(): Promise<NamuTokenHistoryItem[]> {
+  const res = await fetch('/api/namu/token-history', { cache: 'no-store' })
+  if (!res.ok) throw new Error(`발급 이력을 조회하지 못했습니다. (HTTP ${res.status})`)
+  const data: { items: NamuTokenHistoryItem[] } = await res.json()
+  return data.items
 }
 
 // ── Auth APIs ────────────────────────────────────────────────────────────────
@@ -196,7 +210,7 @@ export function syncTossHoldings(): Promise<NamuSyncResult> {
 
 // ── 증권사 체결내역 → 매매이력 동기화 ───────────────────────────────────────
 export type BrokerTradesSyncItem =
-  | { from: string; to: string; fetched: number; inserted: number; skipped: number }
+  | { from: string; to: string; fetched: number; inserted: number; skipped: number; unsettled?: number; unsettled_error?: string }
   | { error: string }
 
 export interface BrokerTradesSyncResult {
@@ -428,6 +442,16 @@ export interface MonthlyReturnPoint {
 export async function fetchMonthlyReturns(): Promise<{ series: MonthlyReturnPoint[]; excluded: string[] }> {
   const res = await fetch('/kiwoom/api/assets/monthly-returns')
   if (!res.ok) throw new Error(`Monthly returns failed: ${res.status}`)
+  return res.json()
+}
+
+export async function fetchAboveMa120(refresh = false): Promise<Ma120ScreenerResponse> {
+  const qs = refresh ? '?refresh=true' : ''
+  const res = await fetch(`/kiwoom/api/screener/above-ma120${qs}`, { cache: 'no-store' })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(typeof err.detail === 'string' ? err.detail : `120선 종목 조회 실패 (HTTP ${res.status})`)
+  }
   return res.json()
 }
 

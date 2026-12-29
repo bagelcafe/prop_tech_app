@@ -40,9 +40,15 @@ class TradeSyncTests(unittest.TestCase):
                 updated_at TEXT NOT NULL, UNIQUE(broker, stock_code))""")
             conn.execute("INSERT INTO holdings (broker, stock_code, stock_name, quantity, avg_buy_price, updated_at) "
                          "VALUES ('toss', '352820', '하이브', 1, 1, 'x')")
+            # 기본 픽스처는 날짜 환산 마이그레이션 적용 이후 상태 (마이그레이션은 별도 테스트)
+            conn.execute("CREATE TABLE app_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO app_migrations VALUES (?, 'x')", (trade_sync.NAMU_DATE_MIGRATION,))
         p = patch.object(holdings_sync, "DB_PATH", self.db)
         p.start()
         self.addCleanup(p.stop)
+        self.executions = patch("trade_sync.fetch_namu_executions", return_value=[])
+        self.fetch_executions = self.executions.start()
+        self.addCleanup(self.executions.stop)
 
     def trades(self):
         with sqlite3.connect(self.db) as conn:
@@ -91,8 +97,9 @@ class TradeSyncTests(unittest.TestCase):
         with sqlite3.connect(self.db) as conn:
             conn.execute("INSERT INTO trades (stock_code, stock_name, trade_type, quantity, price, amount, trade_date, created_at) "
                          "VALUES ('000660', 'SK하이닉스', '매도', 1, 600000, 600000, '20261120', 'x')")
-        fetch_namu.return_value = [namu_row("20261120", "005930", "삼성전자", "코스피매수", 3, 70000),
-                                   namu_row("20261120", "000660", "SK하이닉스", "코스피매도", 1, 600000)]
+        # 종합거래내역 날짜는 결제일(T+2): 20261124 결제 → 20261120 체결
+        fetch_namu.return_value = [namu_row("20261124", "005930", "삼성전자", "코스피매수", 3, 70000),
+                                   namu_row("20261124", "000660", "SK하이닉스", "코스피매도", 1, 600000)]
         fetch_toss.return_value = [toss_tx("352820", "BUY", 1, 172600)]
         result = trade_sync.sync_trades()
         self.assertEqual((result["namu"]["inserted"], result["namu"]["skipped"]), (1, 1))
@@ -133,6 +140,75 @@ class TradeSyncTests(unittest.TestCase):
         trade_sync.sync_trades()
         self.assertTrue(trade_sync.sync_trades()["cached"])
         self.assertEqual(fetch_namu.call_count, 1)
+
+
+    def test_convert_namu_uses_trade_date_from_settlement(self):
+        row = trade_sync.convert_namu([namu_row("20261217", "476830", "알지노믹스", "KOSDAQ매수", 10, 30800)])[0]
+        self.assertEqual(row["trade_date"], "20261215")
+        # 중복 방지 키는 원본(결제일) 기준을 유지해 기존 적재분과 같다
+        base = "20261217|476830|매수|10|30800.0|308000.0|0.0"
+        self.assertEqual(row["order_no"], "namu:" + __import__("hashlib").sha1(f"{base}|1".encode()).hexdigest()[:16])
+
+    def test_unsettled_days_cover_trades_not_yet_settled(self):
+        self.assertEqual(trade_sync.namu_unsettled_days(datetime(2026, 12, 19)), ["20261218", "20261217"])  # 토
+        self.assertEqual(trade_sync.namu_unsettled_days(datetime(2026, 12, 22)), ["20261222", "20261221", "20261218"])
+        self.assertEqual(trade_sync.trade_to_settlement_date("20261223"), "20261228")  # 성탄절 휴장
+
+    def test_convert_namu_executions_subtracts_confirmed(self):
+        ex = [("20261218", {"iem_cd": "476830", "iem_nm": "알지노믹스", "sby_dit_cd_nm": "현금매수", "tot_cns_qty": 1, "cns_amt": 35050}),
+              ("20261218", {"iem_cd": "476830", "iem_nm": "알지노믹스", "sby_dit_cd_nm": "현금매수", "tot_cns_qty": 2, "cns_amt": 71400}),
+              ("20261218", {"iem_cd": "Q580039", "iem_nm": "ETN", "sby_dit_cd_nm": "현금매도", "tot_cns_qty": 2, "cns_amt": 200}),
+              ("20261218", {"iem_cd": "005930", "iem_nm": "미체결", "sby_dit_cd_nm": "현금매수", "tot_cns_qty": 0, "cns_amt": 0}),
+              ("20261218", {"iem_cd": "", "iem_nm": "", "sby_dit_cd_nm": "현금매수", "tot_cns_qty": 1, "cns_amt": 1})]
+        rows = trade_sync.convert_namu_executions(ex, {("20261218", "580039", "매도"): 2})
+        self.assertEqual([(r["stock_code"], r["trade_type"], r["quantity"], r["price"], r["amount"], r["memo"]) for r in rows],
+                         [("476830", "매수", 3, 35483, 106450, trade_sync.NAMU_UNSETTLED_MEMO)])
+        partial = trade_sync.convert_namu_executions(ex[:2], {("20261218", "476830", "매수"): 1})
+        self.assertEqual(partial[0]["quantity"], 2)
+
+    @patch("trade_sync.fetch_toss", return_value=[])
+    @patch("trade_sync.fetch_namu", return_value=[])
+    def test_unsettled_rows_replaced_and_dropped_when_settled(self, fetch_namu, fetch_toss):
+        buy = {"iem_cd": "476830", "iem_nm": "알지노믹스", "sby_dit_cd_nm": "현금매수", "tot_cns_qty": 3, "cns_amt": 106450}
+        with patch("trade_sync.namu_unsettled_days", return_value=["20261218"]):
+            self.fetch_executions.return_value = [("20261218", buy)]
+            result = trade_sync.sync_trades()
+            self.assertEqual(result["namu"]["unsettled"], 1)
+            trade_sync.sync_trades(force=True)  # 재동기화해도 임시 건은 1건 유지
+            self.assertEqual([r[:6] for r in self.trades()], [("476830", "알지노믹스", "매수", 3, 35483, "20261218")])
+            # 결제 후 종합거래내역(결제일 20261222)에 확정 건이 나오면 임시 건은 사라진다
+            fetch_namu.return_value = [namu_row("20261222", "476830", "알지노믹스", "KOSDAQ매수", 3, 35483)]
+            result = trade_sync.sync_trades(force=True)
+            self.assertEqual(result["namu"]["unsettled"], 0)
+            rows = self.trades()
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0][7].startswith("namu:"))
+            with sqlite3.connect(self.db) as conn:
+                self.assertIsNone(conn.execute("SELECT 1 FROM trades WHERE memo = ?", (trade_sync.NAMU_UNSETTLED_MEMO,)).fetchone())
+
+    @patch("trade_sync.fetch_toss", return_value=[])
+    @patch("trade_sync.fetch_namu", return_value=[])
+    def test_execution_failure_keeps_previous_unsettled_rows(self, fetch_namu, fetch_toss):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("INSERT INTO trades (stock_code, stock_name, trade_type, quantity, price, amount, order_no, trade_date, memo, created_at) "
+                         "VALUES ('476830', 'x', '매수', 3, 1, 3, 'namu:tmp', '20261218', ?, 'x')", (trade_sync.NAMU_UNSETTLED_MEMO,))
+        self.fetch_executions.side_effect = HTTPException(status_code=502, detail="체결 실패")
+        result = trade_sync.sync_trades()
+        self.assertEqual(result["namu"]["unsettled_error"], "체결 실패")
+        self.assertEqual(len(self.trades()), 1)
+
+    def test_migration_shifts_existing_namu_dates_once(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("DELETE FROM app_migrations")
+            for order_no, date, memo in (("namu:a", "20261217", "나무 API KOSDAQ매수"), ("namu:b", "20250203", "나무 API 코스피매도"),
+                                         ("toss:c", "20261217", "토스 API"), (None, "20261217", None),
+                                         ("namu:t", "20261218", trade_sync.NAMU_UNSETTLED_MEMO)):
+                conn.execute("INSERT INTO trades (stock_code, stock_name, trade_type, quantity, price, amount, order_no, trade_date, memo, created_at) "
+                             "VALUES ('005930', 'x', '매수', 1, 1, 1, ?, ?, ?, 'x')", (order_no, date, memo))
+            self.assertEqual(trade_sync.migrate_namu_trade_dates(conn), 2)
+            self.assertEqual(trade_sync.migrate_namu_trade_dates(conn), 0)  # 멱등
+            dates = [r[0] for r in conn.execute("SELECT trade_date FROM trades ORDER BY id")]
+        self.assertEqual(dates, ["20261215", "20250124", "20261217", "20261217", "20261218"])  # 20250203 ← 설 연휴
 
 
 class WatchlistRemovalTests(unittest.TestCase):
