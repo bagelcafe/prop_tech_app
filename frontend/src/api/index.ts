@@ -237,7 +237,7 @@ export function syncBrokerTrades(): Promise<BrokerTradesSyncResult> {
   return pendingTradesSync
 }
 
-// 키움 현재가 일괄 조회 (최대 10종목, 서버 5분 캐시). 조회 실패 종목은 null
+// 나무 현재가 일괄 조회 (최대 10종목, 서버 5분 캐시). 조회 실패 종목은 null
 export async function fetchPrices(codes: string[]): Promise<Record<string, number | null>> {
   const res = await fetch('/kiwoom/api/prices', {
     method: 'POST',

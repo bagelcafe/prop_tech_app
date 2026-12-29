@@ -8,9 +8,6 @@ import {
 import { ThemeProvider, createTheme } from '@mui/material/styles'
 import ShowChartIcon from '@mui/icons-material/ShowChart'
 import SearchIcon from '@mui/icons-material/Search'
-import RefreshIcon from '@mui/icons-material/Refresh'
-import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline'
-import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline'
 import TrendingUpIcon from '@mui/icons-material/TrendingUp'
 import TrendingDownIcon from '@mui/icons-material/TrendingDown'
 import TrendingFlatIcon from '@mui/icons-material/TrendingFlat'
@@ -24,8 +21,9 @@ import TradeHistoryTable from '../components/TradeHistoryTable'
 import WatchlistTable from '../components/WatchlistTable'
 import BrokerHoldingsList, { HOLDING_BROKER_COLORS, HOLDING_BROKER_LABELS } from '../components/BrokerHoldingsList'
 import type { BrokerHoldingRow } from '../components/BrokerHoldingsList'
-import { searchStocks, fetchStockData, getTokenStatus, refreshToken, fetchTrades, addTrade, deleteTrade, updateTrade, fetchWatchlist, addToWatchlist, removeFromWatchlist } from '../api'
-import type { StockData, TokenStatus, Trade } from '../types'
+import { searchTossStocks, fetchTossStock, fetchTossCandles, fetchTrades, addTrade, deleteTrade, updateTrade, fetchWatchlist, addToWatchlist, removeFromWatchlist } from '../api'
+import type { CandleInterval, TossCandle, TossStockData } from '../api'
+import type { Trade } from '../types'
 import { useEffect, useMemo } from 'react'
 
 // 키움 페이지 전용 라이트 테마
@@ -75,24 +73,24 @@ const lightTheme = createTheme({
   },
 })
 
-const fmt = (v: string | undefined) =>
-  v ? new Intl.NumberFormat('ko-KR').format(Math.abs(parseInt(v))) : '-'
-
-const fmtBig = (v: string | undefined) => {
-  const n = v ? Math.abs(parseInt(v)) : 0
-  if (n >= 1_000_000_000_000) return `${(n / 1_000_000_000_000).toFixed(1)}조`
-  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(0)}억`
-  return new Intl.NumberFormat('ko-KR').format(n)
+const fmt = (value: string | number | null | undefined) => {
+  if (value == null || value === '') return '-'
+  const number = Number(value)
+  return Number.isFinite(number) ? new Intl.NumberFormat('ko-KR').format(number) : '-'
 }
 
 export default function KiwoomPage() {
   const [searchParams] = useSearchParams()
   const [loading, setLoading] = useState(false)
-  const [data, setData] = useState<StockData | null>(null)
+  const [data, setData] = useState<TossStockData | null>(null)
+  const [candles, setCandles] = useState<TossCandle[]>([])
+  const [dailyCandles, setDailyCandles] = useState<TossCandle[]>([])
+  const [interval, setInterval] = useState<CandleInterval>('1d')
+  const [chartLoading, setChartLoading] = useState(false)
+  const [chartError, setChartError] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [pendingCode, setPendingCode] = useState('')
-  const [token, setToken] = useState<TokenStatus | null>(null)
-  const [tokenLoading, setTokenLoading] = useState(false)
+  const requestId = useRef(0)
 
   // 매매이력 상태
   const [trades, setTrades] = useState<Trade[]>([])
@@ -112,10 +110,6 @@ export default function KiwoomPage() {
   // 나무·토스 보유종목 (차트 평균단가선용)
   const [holdingRows, setHoldingRows] = useState<BrokerHoldingRow[]>([])
 
-  const loadTokenStatus = async () => {
-    try { setToken(await getTokenStatus()) } catch { /* silent */ }
-  }
-
   const loadWatchlistCodes = async () => {
     try {
       const res = await fetchWatchlist()
@@ -123,12 +117,7 @@ export default function KiwoomPage() {
     } catch { /* silent */ }
   }
 
-  useEffect(() => { loadTokenStatus(); loadWatchlistCodes() }, [])
-
-  const handleTokenRefresh = async () => {
-    setTokenLoading(true)
-    try { await refreshToken(); await loadTokenStatus() } finally { setTokenLoading(false) }
-  }
+  useEffect(() => { void loadWatchlistCodes() }, [])
 
   const handleSelect = (code: string) => {
     setPendingCode(code)
@@ -136,13 +125,20 @@ export default function KiwoomPage() {
 
   const loadTrades = useCallback(async (code: string) => {
     setTradesLoading(true)
-    try { setTrades(await fetchTrades(code)) } catch { setTrades([]) } finally { setTradesLoading(false) }
+    try {
+      const result = await fetchTrades(code)
+      if (currentCode.current === code) setTrades(result)
+    } catch (e) {
+      if (currentCode.current === code) setError(e instanceof Error ? e.message : '매매이력 조회 실패')
+    } finally {
+      if (currentCode.current === code) setTradesLoading(false)
+    }
   }, [])
 
   // 보유종목 동기화 후: 관심종목(보유 중복 삭제)·현재 종목 매매이력(신규 체결) 재조회.
   // BrokerHoldingsList의 load 의존성이므로 참조가 바뀌지 않도록 현재 종목은 ref로 읽는다.
   const currentCode = useRef<string | undefined>(undefined)
-  currentCode.current = data?.info?.stk_cd
+  currentCode.current = data?.stock.symbol
   const handleHoldingsSynced = useCallback(({ watchlistRemoved, tradesInserted }: { watchlistRemoved: number; tradesInserted: number }) => {
     if (watchlistRemoved) {
       setWatchlistRefresh((v) => v + 1)
@@ -151,17 +147,67 @@ export default function KiwoomPage() {
     if (tradesInserted && currentCode.current) void loadTrades(currentCode.current)
   }, [loadTrades])
 
-  const handleSearch = async () => {
+  const loadStock = async (code: string) => {
+    const id = ++requestId.current
+    setPendingCode(code)
+    setLoading(true)
+    setError(null)
+    setData(null)
+    setCandles([])
+    setDailyCandles([])
+    setChartError('')
+    setChartLoading(false)
+    setInterval('1d')
+    setTrades([])
+    setTradesLoading(false)
+    const [stock, chart, tradeResult] = await Promise.allSettled([
+      fetchTossStock(code),
+      fetchTossCandles(code, '1d'),
+      fetchTrades(code),
+    ])
+    if (id !== requestId.current) return
+    if (stock.status === 'fulfilled') {
+      setData(stock.value)
+    } else {
+      setError(stock.reason instanceof Error ? stock.reason.message : '종목 조회 실패')
+    }
+    if (chart.status === 'fulfilled') {
+      setCandles(chart.value)
+      setDailyCandles(chart.value)
+    } else {
+      setChartError(chart.reason instanceof Error ? chart.reason.message : '차트 조회 실패')
+    }
+    if (tradeResult.status === 'fulfilled') {
+      setTrades(tradeResult.value)
+    } else if (stock.status === 'fulfilled') {
+      setError(tradeResult.reason instanceof Error ? tradeResult.reason.message : '매매이력 조회 실패')
+    }
+    setLoading(false)
+  }
+
+  const handleSearch = () => {
     if (!pendingCode) { setError('종목을 선택하거나 6자리 코드를 입력하세요.'); return }
-    setLoading(true); setError(null)
+    void loadStock(pendingCode)
+  }
+
+  const handleIntervalChange = async (next: CandleInterval) => {
+    if (!data || next === interval) return
+    const id = ++requestId.current
+    setInterval(next)
+    setChartLoading(true)
+    setChartError('')
     try {
-      const result = await fetchStockData(pendingCode)
-      setData(result)
-      await loadTrades(pendingCode)
+      const chart = await fetchTossCandles(data.stock.symbol, next)
+      if (id !== requestId.current) return
+      setCandles(chart)
+      if (next === '1d') setDailyCandles(chart)
     } catch (e) {
-      setError(e instanceof Error ? e.message : '데이터 조회 실패')
-      setData(null)
-    } finally { setLoading(false) }
+      if (id !== requestId.current) return
+      setCandles([])
+      setChartError(e instanceof Error ? e.message : '차트 조회 실패')
+    } finally {
+      if (id === requestId.current) setChartLoading(false)
+    }
   }
 
   const handleAddTrade = async (trade: Parameters<typeof addTrade>[0]) => {
@@ -178,18 +224,18 @@ export default function KiwoomPage() {
 
   const handleDeleteTrade = async (id: number) => {
     await deleteTrade(id)
-    if (data?.info?.stk_cd) await loadTrades(data.info.stk_cd)
+    if (data?.stock.symbol) await loadTrades(data.stock.symbol)
   }
 
   const handleUpdateTrade = async (id: number, payload: { quantity: number; price: number; amount: number; trade_date: string }) => {
     await updateTrade(id, payload)
-    if (data?.info?.stk_cd) await loadTrades(data.info.stk_cd)
+    if (data?.stock.symbol) await loadTrades(data.stock.symbol)
   }
 
   const handleToggleWatchlist = async () => {
-    if (!data?.info) return
-    const code = data.info.stk_cd
-    const name = data.info.stk_nm
+    if (!data?.stock) return
+    const code = data.stock.symbol
+    const name = data.stock.name
     if (watchlistCodes.has(code)) {
       await removeFromWatchlist(code)
       setWatchlistCodes((prev) => { const s = new Set(prev); s.delete(code); return s })
@@ -200,46 +246,42 @@ export default function KiwoomPage() {
     setWatchlistRefresh((v) => v + 1)
   }
 
-  const handleWatchlistStockClick = async (code: string) => {
-    setPendingCode(code)
-    setLoading(true); setError(null)
-    try {
-      const result = await fetchStockData(code)
-      setData(result)
-      await loadTrades(code)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '데이터 조회 실패')
-      setData(null)
-    } finally { setLoading(false) }
-  }
+  const handleWatchlistStockClick = (code: string) => { void loadStock(code) }
 
   useEffect(() => {
     const code = searchParams.get('code')
-    if (code && /^\d{6}$/.test(code) && code !== data?.info?.stk_cd) {
-      void handleWatchlistStockClick(code)
+    if (code && /^[A-Z0-9]{6}$/.test(code) && code !== data?.stock.symbol) {
+      handleWatchlistStockClick(code)
     }
   }, [searchParams])
 
-  const info = data?.info
+  const info = data?.stock
   const avgLines = useMemo(() => holdingRows
-    .filter((r) => r.code === info?.stk_cd && r.avgPrice > 0)
+    .filter((r) => r.code === info?.symbol && r.avgPrice > 0)
     .map((r) => ({ label: HOLDING_BROKER_LABELS[r.broker], price: r.avgPrice, color: HOLDING_BROKER_COLORS[r.broker] })),
-  [holdingRows, info?.stk_cd])
-  const change = info ? parseInt(info.pred_pre) : 0
-  const direction = change > 0 ? 'up' : change < 0 ? 'down' : 'flat'
+  [holdingRows, info?.symbol])
+  const quoteDate = data?.price?.timestamp?.slice(0, 10)
+  const currentPrice = data?.price?.lastPrice ? Number(data.price.lastPrice) : null
+  const currentCandle = dailyCandles.find((candle) => candle.date === quoteDate)
+  const previousCandle = quoteDate ? [...dailyCandles].reverse().find((candle) => candle.date < quoteDate) : undefined
+  const previousClose = previousCandle ? Number(previousCandle.close) : null
+  const change = currentPrice != null && Number.isFinite(currentPrice) && previousClose != null && Number.isFinite(previousClose) && previousClose > 0
+    ? currentPrice - previousClose : null
+  const changeRate = change != null && previousClose ? (change / previousClose) * 100 : null
+  const direction = change != null && change > 0 ? 'up' : change != null && change < 0 ? 'down' : 'flat'
   // 한국 주식 컨벤션: 상승=빨강, 하락=파랑
   const priceColor = { up: '#e11d48', down: '#2563eb', flat: '#64748b' }[direction]
   const PriceIcon = direction === 'up' ? TrendingUpIcon : direction === 'down' ? TrendingDownIcon : TrendingFlatIcon
 
   const metrics = info ? [
-    ['시가', fmt(info.open_pric)],
-    ['고가', fmt(info.high_pric)],
-    ['저가', fmt(info.low_pric)],
-    ['거래량', fmt(info.trde_qty)],
-    ['거래대금', fmtBig(info.trde_prica)],
-    ['PER', info.per ?? '-'],
-    ['PBR', info.pbr ?? '-'],
-    ['EPS', info.eps ? fmt(info.eps) : '-'],
+    ['시가', fmt(currentCandle?.open)],
+    ['고가', fmt(currentCandle?.high)],
+    ['저가', fmt(currentCandle?.low)],
+    ['거래량', fmt(currentCandle?.volume)],
+    ['시장', info.market || '-'],
+    ['종목 유형', info.securityType || '-'],
+    ['상장일', info.listDate || '-'],
+    ['발행주식수', fmt(info.sharesOutstanding)],
   ] : []
 
   return (
@@ -251,42 +293,20 @@ export default function KiwoomPage() {
         <Box>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 0.5 }}>
             <ShowChartIcon sx={{ color: 'primary.main', fontSize: 32 }} />
-            <Typography variant="h4">키움 주식 정보</Typography>
+            <Typography variant="h4">국내 주식 정보</Typography>
           </Box>
           <Typography variant="body1" color="text.secondary">
-            키움증권 REST API 기반 실시간 주식 데이터
+            토스증권 API 기반 주식 데이터
           </Typography>
         </Box>
 
-        {/* Token badge */}
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-          {token && (
-            <Chip
-              size="small"
-              icon={token.has_token ? <CheckCircleOutlineIcon fontSize="small" /> : <ErrorOutlineIcon fontSize="small" />}
-              label={token.has_token ? `Token OK · ${token.expires_dt ?? ''}` : 'No Token'}
-              color={token.has_token ? 'success' : 'error'}
-              variant="outlined"
-              sx={{ fontSize: '0.72rem' }}
-            />
-          )}
-          <Button
-            size="small"
-            startIcon={<RefreshIcon />}
-            onClick={handleTokenRefresh}
-            disabled={tokenLoading}
-            variant="outlined"
-          >
-            토큰 갱신
-          </Button>
-        </Box>
       </Box>
 
       {/* Watchlist Table */}
       <WatchlistTable onStockClick={handleWatchlistStockClick} refreshTrigger={watchlistRefresh} />
 
       {/* 나무·토스 국내 보유종목 — 선택 시 아래 차트·매매이력 표시 */}
-      <BrokerHoldingsList onStockClick={handleWatchlistStockClick} onRowsLoaded={setHoldingRows} selectedCode={info?.stk_cd} onSynced={handleHoldingsSynced} />
+      <BrokerHoldingsList onStockClick={handleWatchlistStockClick} onRowsLoaded={setHoldingRows} selectedCode={info?.symbol} onSynced={handleHoldingsSynced} />
 
       {/* Search */}
       <Card sx={{ mb: 3, overflow: 'visible' }}>
@@ -299,9 +319,14 @@ export default function KiwoomPage() {
               <AutocompleteInput
                 placeholder="종목명 또는 6자리 코드 (예: 삼성전자, 005930)"
                 fetchSuggestions={async (q) => {
-                  if (/^\d{6}$/.test(q)) return [{ label: q, value: q }]
-                  const results = await searchStocks(q)
-                  return results.map((r) => ({ label: r.stk_nm, value: r.stk_cd, extra: r.stk_cd }))
+                  if (/^[A-Z0-9]{6}$/.test(q.toUpperCase())) return [{ label: q.toUpperCase(), value: q.toUpperCase() }]
+                  try {
+                    const results = await searchTossStocks(q, 'kr')
+                    return results.map((r) => ({ label: r.name, value: r.symbol, extra: r.symbol }))
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : '종목 검색 실패')
+                    throw e
+                  }
                 }}
                 onSelect={(value) => handleSelect(value)}
                 disabled={loading}
@@ -336,34 +361,34 @@ export default function KiwoomPage() {
               <CardContent sx={{ p: 3 }}>
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', mb: 2 }}>
                   <Box>
-                    <Typography variant="h5" fontWeight={800} mb={0.5}>{info.stk_nm}</Typography>
-                    <Chip label={info.stk_cd} size="small"
+                    <Typography variant="h5" fontWeight={800} mb={0.5}>{info.name}</Typography>
+                    <Chip label={info.symbol} size="small"
                       sx={{ fontFamily: 'monospace', bgcolor: 'action.selected', fontSize: '0.75rem' }} />
                   </Box>
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                     <Button
                       size="small"
-                      variant={watchlistCodes.has(info.stk_cd) ? 'contained' : 'outlined'}
+                      variant={watchlistCodes.has(info.symbol) ? 'contained' : 'outlined'}
                       color="warning"
-                      startIcon={watchlistCodes.has(info.stk_cd) ? <StarIcon /> : <StarBorderIcon />}
+                      startIcon={watchlistCodes.has(info.symbol) ? <StarIcon /> : <StarBorderIcon />}
                       onClick={handleToggleWatchlist}
                       sx={{ fontSize: '0.75rem' }}
                     >
-                      {watchlistCodes.has(info.stk_cd) ? '관심종목' : '관심추가'}
+                      {watchlistCodes.has(info.symbol) ? '관심종목' : '관심추가'}
                     </Button>
                     <PriceIcon sx={{ color: priceColor, fontSize: 36 }} />
                   </Box>
                 </Box>
                 <Divider sx={{ my: 2 }} />
                 <Typography variant="h4" sx={{ color: priceColor, fontWeight: 800, mb: 0.5 }}>
-                  ₩{fmt(info.cur_prc)}
+                  {data.price ? `₩${fmt(data.price.lastPrice)}` : '시세 없음'}
                 </Typography>
                 <Box sx={{ display: 'flex', gap: 1 }}>
                   <Typography variant="body1" sx={{ color: priceColor, fontWeight: 600 }}>
-                    {change > 0 ? '+' : ''}{fmt(info.pred_pre)}
+                    {change == null ? '-' : `${change > 0 ? '+' : ''}${fmt(change)}`}
                   </Typography>
                   <Typography variant="body1" sx={{ color: priceColor, fontWeight: 600 }}>
-                    ({info.flu_rt}%)
+                    {changeRate == null ? '' : `(${changeRate > 0 ? '+' : ''}${changeRate.toFixed(2)}%)`}
                   </Typography>
                 </Box>
                 <Divider sx={{ my: 2 }} />
@@ -379,7 +404,9 @@ export default function KiwoomPage() {
             </Card>
 
             {/* Chart */}
-            <KiwoomChart data={data.chart} stockName={info.stk_nm} isUp={change >= 0} trades={trades} avgLines={avgLines} />
+            <KiwoomChart candles={candles} currency={info.currency} stockName={info.name} isUp={(change ?? 0) >= 0}
+              interval={interval} onIntervalChange={handleIntervalChange} loading={chartLoading} error={chartError}
+              trades={trades} avgLines={avgLines} />
 
             {/* 매매이력 */}
             <TradeHistoryTable
@@ -397,10 +424,10 @@ export default function KiwoomPage() {
       <TradeInputDialog
         open={tradeDialogOpen}
         onClose={() => setTradeDialogOpen(false)}
-        defaultStockCode={data?.info?.stk_cd}
-        defaultStockName={data?.info?.stk_nm}
+        defaultStockCode={data?.stock.symbol}
+        defaultStockName={data?.stock.name}
         onAdd={handleAddTrade}
-        onSaved={() => { if (data?.info?.stk_cd) loadTrades(data.info.stk_cd) }}
+        onSaved={() => { if (data?.stock.symbol) void loadTrades(data.stock.symbol) }}
         onSaveResult={(ok, message) => setTradeToast({ open: true, message, severity: ok ? 'success' : 'error' })}
       />
 
@@ -409,7 +436,7 @@ export default function KiwoomPage() {
         trade={editingTrade}
         onClose={() => setEditingTrade(null)}
         onUpdate={handleUpdateTrade}
-        onSaved={() => { if (data?.info?.stk_cd) loadTrades(data.info.stk_cd) }}
+        onSaved={() => { if (data?.stock.symbol) void loadTrades(data.stock.symbol) }}
         onSaveResult={(ok, message) => setTradeToast({ open: true, message, severity: ok ? 'success' : 'error' })}
       />
 

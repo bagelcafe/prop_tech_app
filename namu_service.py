@@ -36,6 +36,12 @@ SUCCESS_CODES = {"00000", "00166", "00218"}
 # 무효 토큰은 HTTP 400 + IGW40043 으로 온다(실측). 다른 곳에서 재발급하면 기존 토큰이 폐기된다.
 INVALID_TOKEN_CODE = "IGW40043"
 BALANCE_INPUT = {"bnc_bse_cd": "1", "ltg_aot_dit_cd": "9", "aet_bse": "2", "qut_dit_cd": "UNT", "aly_qut_cd": "2"}
+EXECUTION_PATH = "/krstock/inquiry/v1/dailyOrderExecution"
+EXECUTION_MESSAGE_HINTS = (
+    "휴장", "휴일", "공휴일", "영업일", "거래일", "주문일", "조회일", "당일", "미래", "과거",
+    "조회", "기간", "시간", "계좌", "체결", "데이터", "없", "아닙", "불가", "오류", "입력",
+    "범위", "잘못", "가능", "이전", "이후", "초과", "미만", "이상", "제한",
+)
 
 _token_lock = threading.Lock()
 _history_lock = threading.Lock()
@@ -150,13 +156,28 @@ def _is_invalid_token(response):
         return False
 
 
+def _log_execution_failure(body, response_status, rsp_cd=None, rsp_msg=None):
+    input_block = body.get("Input_0") if isinstance(body, dict) else None
+    day = input_block.get("orr_dt") if isinstance(input_block, dict) else None
+    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{8}", day):
+        day = "invalid"
+    code = str(rsp_cd) if rsp_cd is not None else "-"
+    if not re.fullmatch(r"(?:[0-9]{1,5}|IGW[0-9]{5})|-", code):
+        code = "invalid"
+    hints = [word for word in EXECUTION_MESSAGE_HINTS if isinstance(rsp_msg, str) and word in rsp_msg]
+    logger.warning(
+        "나무 체결조회 진단: 주문일=%s HTTP=%s rsp_cd=%s 메시지단서=%s",
+        day, response_status, code, ",".join(hints) if hints else "없음",
+    )
+
+
 def call_namu(path, body, extra_headers=None):
     """POST 호출 후 (응답 JSON, 응답 헤더)를 반환한다. HTTP 200이어도 rsp_cd 오류면 실패 처리."""
     token = get_token()
     headers = {"Content-Type": "application/json;charset=utf-8", "Authorization": f"Bearer {token}"}
     headers.update(extra_headers or {})
+    response = None
     try:
-        response = None
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             _wait_call_slot()
             response = requests.post(f"{BASE_URL}{path}", json=body, headers=headers, timeout=15)
@@ -169,18 +190,29 @@ def call_namu(path, body, extra_headers=None):
                 break
             time.sleep(2 ** attempt)
         if response.status_code == 429:
+            if path == EXECUTION_PATH:
+                _log_execution_failure(body, response.status_code)
             raise HTTPException(status_code=429, detail="나무증권 호출 한도를 초과했습니다. 잠시 후 다시 시도하세요.")
         if not response.ok:
+            if path == EXECUTION_PATH:
+                _log_execution_failure(body, response.status_code)
             raise HTTPException(status_code=502, detail=f"나무증권 조회에 실패했습니다. (HTTP {response.status_code})")
         data = response.json()
         if not isinstance(data, dict):
             raise ValueError("Invalid response")
         rsp_cd = data.get("rsp_cd")
         if rsp_cd is not None and str(rsp_cd) not in SUCCESS_CODES:
-            logger.warning("나무증권 응답 오류: path=%s rsp_cd=%s", path, rsp_cd)
+            if path == EXECUTION_PATH:
+                _log_execution_failure(body, response.status_code, rsp_cd, data.get("rsp_msg"))
+                if not re.fullmatch(r"(?:[0-9]{1,5}|IGW[0-9]{5})", str(rsp_cd)):
+                    raise HTTPException(status_code=502, detail="나무증권 체결조회 오류 코드 형식이 올바르지 않습니다.")
+            else:
+                logger.warning("나무증권 응답 오류: path=%s rsp_cd=%s", path, rsp_cd)
             raise HTTPException(status_code=502, detail=f"나무증권 조회에 실패했습니다. (코드 {rsp_cd})")
         return data, response.headers
     except (requests.RequestException, ValueError, TypeError, AttributeError):
+        if path == EXECUTION_PATH:
+            _log_execution_failure(body, response.status_code if response is not None else "연결실패")
         raise HTTPException(status_code=502, detail="나무증권 서버에 연결할 수 없습니다.") from None
 
 

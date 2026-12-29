@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import auth
 import holdings_sync
 import namu_service
+import trade_sync
 
 
 ACCOUNT = "12345678901"
@@ -116,6 +117,53 @@ class NamuServiceTests(unittest.TestCase):
             namu_service.sync_holdings()
         self.assertEqual(ctx.exception.status_code, 502)
         self.assertEqual(self.holdings(), before)
+
+    @patch("namu_service.requests.post")
+    def test_execution_error_logs_date_and_safe_message_hints(self, post):
+        post.side_effect = [
+            token_response(),
+            response({"rsp_cd": "11512", "rsp_msg": f"조회일 영업일 아님 {ACCOUNT} 개인이름 token", "extra": "secret"}),
+        ]
+        body = {"Input_0": {"orr_dt": "20261229", "act_no": ACCOUNT}}
+        with self.assertLogs("namu", level="WARNING") as logs, self.assertRaises(HTTPException) as ctx:
+            namu_service.call_namu(namu_service.EXECUTION_PATH, body)
+        output = " ".join(logs.output)
+        self.assertIn("주문일=20261229 HTTP=200 rsp_cd=11512", output)
+        self.assertIn("영업일", output)
+        self.assertIn("조회일", output)
+        for secret in (ACCOUNT, "개인이름", "token", "secret"):
+            self.assertNotIn(secret, output)
+        self.assertEqual(ctx.exception.detail, "나무증권 조회에 실패했습니다. (코드 11512)")
+
+    @patch("namu_service.requests.post")
+    def test_execution_failure_rejects_untrusted_diagnostic_fields(self, post):
+        post.side_effect = [token_response(), response({"rsp_cd": ACCOUNT, "rsp_msg": ACCOUNT})]
+        body = {"Input_0": {"orr_dt": ACCOUNT, "act_no": ACCOUNT}}
+        with self.assertLogs("namu", level="WARNING") as logs, self.assertRaises(HTTPException) as ctx:
+            namu_service.call_namu(namu_service.EXECUTION_PATH, body)
+        self.assertIn("주문일=invalid HTTP=200 rsp_cd=invalid 메시지단서=없음", logs.output[0])
+        self.assertNotIn(ACCOUNT, " ".join(logs.output))
+        self.assertNotIn(ACCOUNT, ctx.exception.detail)
+
+    @patch("namu_service.requests.post")
+    def test_execution_http_error_logs_date_without_body(self, post):
+        post.side_effect = [token_response(), response({"rsp_msg": ACCOUNT}, status=500)]
+        with self.assertLogs("namu", level="WARNING") as logs, self.assertRaises(HTTPException):
+            namu_service.call_namu(namu_service.EXECUTION_PATH, {"Input_0": {"orr_dt": "20261224", "act_no": ACCOUNT}})
+        self.assertIn("주문일=20261224 HTTP=500", logs.output[0])
+        self.assertNotIn(ACCOUNT, " ".join(logs.output))
+
+    @patch("namu_service.requests.post")
+    def test_execution_diagnostic_identifies_failed_day_after_success(self, post):
+        post.side_effect = [
+            token_response(),
+            response({"rsp_cd": "00000", "Output_0": []}),
+            response({"rsp_cd": "11512", "rsp_msg": "조회일이 영업일이 아닙니다."}),
+        ]
+        with self.assertLogs("namu", level="WARNING") as logs, self.assertRaises(HTTPException):
+            trade_sync.fetch_namu_executions(["20261229", "20261228", "20261224"])
+        self.assertIn("주문일=20261228 HTTP=200 rsp_cd=11512", logs.output[0])
+        self.assertEqual(post.call_count, 3)
 
     def test_invalid_items_are_rejected(self):
         for bad in (item("00593", "짧은코드", 1, 100), item("005930", "삼성전자", -1, 100),
