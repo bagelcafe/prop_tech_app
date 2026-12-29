@@ -29,6 +29,7 @@ frontend/vite.config.d.ts
 # Databases & runtime data
 *.db
 stats.json
+namu_token_history.json
 kiwoom_fastapi/stock_list_cache.json
 
 # Backup & temp files

@@ -3,10 +3,10 @@ import { Alert, Box, Button, Paper, TextField, Typography } from '@mui/material'
 import LockIcon from '@mui/icons-material/Lock'
 import { fetchAuthStatus, login as apiLogin, logout as apiLogout } from './api'
 
-// 서버가 보호 API 에 401 을 돌려주면(세션 만료 등) 이 이벤트로 로그인 화면으로 전환한다.
+// 인증 미들웨어의 세션 만료 401만 로그인 화면으로 전환한다.
 const AUTH_REQUIRED_EVENT = 'auth:required'
 
-/** window.fetch 를 감싸 같은 출처 API 의 401 응답을 감지한다. main.tsx 에서 1회 호출. */
+/** window.fetch 를 감싸 관리자 세션 만료 응답만 감지한다. main.tsx 에서 1회 호출. */
 export function installAuthInterceptor() {
   const original = window.fetch.bind(window)
   window.fetch = async (input, init) => {
@@ -14,7 +14,12 @@ export function installAuthInterceptor() {
     if (res.status === 401) {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       const path = new URL(url, window.location.origin)
-      if (path.origin === window.location.origin && !path.pathname.startsWith('/api/auth/')) {
+      const body = await res.clone().json().catch(() => null)
+      if (
+        path.origin === window.location.origin
+        && !path.pathname.startsWith('/api/auth/')
+        && body?.detail === '로그인이 필요합니다.'
+      ) {
         window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT))
       }
     }

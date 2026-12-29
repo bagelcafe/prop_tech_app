@@ -1,11 +1,14 @@
 import os
+import json
 import sqlite3
 import tempfile
 import unittest
 from decimal import Decimal
 from unittest.mock import Mock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+import auth
 import holdings_sync
 import namu_service
 
@@ -49,7 +52,8 @@ class NamuServiceTests(unittest.TestCase):
                 [("namuh", "005930", "삼성전자", 1, 100, "old"), ("namuh", "004690", "삼천리", 1, 100, "old"),
                  ("mirae", "005930", "삼성전자", 7, 70000, "old")],
             )
-        patches = [patch.object(holdings_sync, "DB_PATH", self.db_path), patch.object(namu_service, "CALL_INTERVAL", 0),
+        patches = [patch.object(holdings_sync, "DB_PATH", self.db_path), patch.object(holdings_sync, "DATA_DIR", self.tmp.name),
+                   patch.object(namu_service, "CALL_INTERVAL", 0),
                    patch.dict(os.environ, ENV), patch("namu_service.time.sleep")]
         for p in patches:
             p.start()
@@ -119,6 +123,23 @@ class NamuServiceTests(unittest.TestCase):
                     item("005930", "", 1, 100), item("005930", "삼성전자", 1, 0)):
             with self.assertRaises(ValueError, msg=bad):
                 namu_service.aggregate_items([bad])
+
+    def test_zero_qty_row_with_blank_code_is_skipped(self):
+        # 실측(2026-12): 잔고수량 0·미결제수량만 남은 행이 종목코드·종목명 빈 값으로 온다.
+        blank = {"iem_cd": "", "iem_nm": "", "rsdl_qty": "0.0", "phs_pr": "0", "ny_stl_qty": "3"}
+        items = namu_service.aggregate_items([item("005930", "삼성전자", 1, 100), blank])
+        self.assertEqual([i["stock_code"] for i in items], ["005930"])
+        with self.assertRaises(ValueError):
+            namu_service.aggregate_items([dict(blank, rsdl_qty="1")])
+        with self.assertRaises(ValueError):
+            namu_service.aggregate_items([dict(blank, rsdl_qty="abc")])
+
+    @patch("namu_service.requests.post")
+    def test_blank_zero_qty_row_does_not_fail_sync(self, post):
+        blank = {"iem_cd": "", "iem_nm": "", "rsdl_qty": "0.0", "phs_pr": "0"}
+        post.side_effect = [token_response(), response(balance([item("005930", "삼성전자", 2, 100), blank]))]
+        namu_service.sync_holdings()
+        self.assertEqual(self.holdings()["005930"][0], 2)
 
     @patch("namu_service.requests.post")
     def test_invalid_item_leaves_db_unchanged(self, post):
@@ -203,6 +224,98 @@ class NamuServiceTests(unittest.TestCase):
     def test_weighted_average_rounding(self):
         items = namu_service.aggregate_items([item("005930", "삼성전자", 1, 100), item("005930", "삼성전자", 2, 101)])
         self.assertEqual(items[0]["avg_buy_price"], Decimal("100.67"))
+
+    @patch("namu_service.call_namu")
+    def test_fetch_current_price(self, call):
+        call.return_value = ({"Output_0": {"stck_prpr": "75200"}, "rsp_cd": "00000"}, {})
+        self.assertEqual(namu_service.fetch_current_price("005930"), 75200)
+        call.assert_called_once_with(
+            "/krstock/quote/v1/currentPrice",
+            {"Input_0": {"iem_cd": "005930", "market_cd": "KRX"}},
+        )
+
+    @patch("namu_service.call_namu")
+    def test_invalid_current_price_is_rejected(self, call):
+        for payload in ({"Output_0": {}}, {"Output_0": {"stck_prpr": "0"}},
+                        {"Output_0": {"stck_prpr": "12.5"}}, {"Output_0": []}):
+            with self.subTest(payload=payload):
+                call.return_value = (payload, {})
+                with self.assertRaises(HTTPException) as ctx:
+                    namu_service.fetch_current_price("005930")
+                self.assertEqual(ctx.exception.status_code, 502)
+
+        with self.assertRaises(ValueError):
+            namu_service.fetch_current_price("123")
+
+    @patch("namu_service.requests.post")
+    def test_token_history_records_issuance_not_cache_hits(self, post):
+        post.side_effect = [token_response(), response({"access_token": "new", "expires_in": 86400})]
+        self.assertEqual(namu_service.get_token(), "token")
+        self.assertEqual(namu_service.get_token(), "token")
+        self.assertEqual(namu_service.get_token(previous_token="token"), "new")
+        with open(os.path.join(self.tmp.name, "namu_token_history.json"), encoding="utf-8") as file:
+            history = json.load(file)
+        self.assertEqual([item["reason"] for item in history], ["initial", "invalidated"])
+        self.assertTrue(all(item["ip"] is None and item["issued_at"] for item in history))
+        self.assertTrue(all(item["origin"] == "127.0.0.1" for item in history))
+        self.assertNotIn("token", json.dumps(history))
+        self.assertEqual(post.call_count, 2)
+
+    @patch("namu_service.requests.post", return_value=token_response())
+    def test_existing_history_without_origin_is_preserved(self, post):
+        path = os.path.join(self.tmp.name, "namu_token_history.json")
+        previous = {"issued_at": "2026-12-11 15:50:33", "reason": "initial", "ip": None}
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump([previous], file)
+        namu_service.get_token()
+        with open(path, encoding="utf-8") as file:
+            history = json.load(file)
+        self.assertEqual(history[0], previous)
+        self.assertEqual(history[1]["origin"], "127.0.0.1")
+
+    @patch("namu_service.requests.post", return_value=token_response())
+    def test_expired_token_recorded_and_failed_issue_not_recorded(self, post):
+        namu_service.get_token()
+        namu_service._token_expires_at = 0
+        namu_service.get_token()
+        post.return_value = response({}, 500)
+        namu_service._token_expires_at = 0
+        with self.assertRaises(HTTPException):
+            namu_service.get_token()
+        with open(os.path.join(self.tmp.name, "namu_token_history.json"), encoding="utf-8") as file:
+            self.assertEqual([item["reason"] for item in json.load(file)], ["initial", "expired"])
+
+    @patch("namu_service.requests.post", return_value=token_response())
+    def test_corrupt_history_is_not_overwritten_and_token_remains_cached(self, post):
+        path = os.path.join(self.tmp.name, "namu_token_history.json")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("{broken")
+        with self.assertLogs("namu", level="ERROR"):
+            with self.assertRaises(HTTPException) as ctx:
+                namu_service.get_token()
+        self.assertEqual(ctx.exception.status_code, 500)
+        with open(path, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "{broken")
+        self.assertEqual(namu_service.get_token(), "token")
+        self.assertEqual(post.call_count, 1)
+
+    @patch("namu_service.requests.post", return_value=token_response())
+    def test_history_endpoint_is_protected_and_does_not_issue_token(self, post):
+        app = FastAPI()
+        app.include_router(auth.router)
+        app.include_router(namu_service.router)
+        app.add_middleware(auth.AuthMiddleware)
+        with patch.dict(os.environ, {"APP_PASSWORD": "test-password", "APP_SESSION_SECRET": "test-secret"}):
+            client = TestClient(app)
+            self.assertEqual(client.get("/api/namu/token-history").status_code, 401)
+            self.assertEqual(client.post("/api/auth/login", json={"password": "test-password"}).status_code, 200)
+            self.assertEqual(client.get("/api/namu/token-history").json(), {"items": []})
+            post.assert_not_called()
+            namu_service.get_token()
+            result = client.get("/api/namu/token-history")
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.headers["cache-control"], "no-store")
+            self.assertEqual(result.json()["items"][0]["reason"], "initial")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from dotenv import load_dotenv
 import httpx
@@ -285,14 +285,14 @@ async def request_condition_websocket(
     """키움 WebSocket 로그인 후 조건검색 전문을 요청하고 응답 본문을 반환합니다."""
     access_token = await get_access_token()
     if not access_token:
-        raise HTTPException(status_code=401, detail="Access Token이 없습니다.")
+        raise HTTPException(status_code=502, detail="키움 Access Token을 발급하지 못했습니다.")
 
     try:
         async with websockets.connect(KIWOOM_WEBSOCKET_URL, open_timeout=10, close_timeout=10) as websocket:
             await websocket.send(json.dumps({"trnm": "LOGIN", "token": access_token}))
             login_response = json.loads(await asyncio.wait_for(websocket.recv(), timeout=15))
             if str(login_response.get("return_code", "0")) != "0":
-                raise HTTPException(status_code=401, detail=login_response.get("return_msg", "키움 WebSocket 로그인 실패"))
+                raise HTTPException(status_code=502, detail="키움 WebSocket 인증에 실패했습니다.")
 
             await websocket.send(json.dumps(body))
             response = json.loads(await asyncio.wait_for(websocket.recv(), timeout=15))
@@ -396,7 +396,7 @@ async def search_stock_by_name(query: str):
     """
     access_token = await get_access_token()
     if not access_token:
-        return JSONResponse(status_code=401, content={"error": "Access Token이 없습니다."})
+        return JSONResponse(status_code=502, content={"error": "키움 Access Token을 발급하지 못했습니다."})
 
     try:
         # 캐시가 비어있으면 우선 로컬 JSON 파일에서 읽기를 시도
@@ -439,8 +439,8 @@ async def get_stock_data(code: str):
 
     if not access_token:
         return JSONResponse(
-            status_code=401,
-            content={"error": "Access Token이 없습니다. /token/refresh 를 호출하거나 지정단말기 IP를 확인하세요."},
+            status_code=502,
+            content={"error": "키움 Access Token을 발급하지 못했습니다. 지정단말기 IP를 확인하세요."},
         )
 
     headers = {
@@ -682,8 +682,8 @@ async def get_watchlist_summary():
     access_token = await get_access_token()
     if not access_token:
         return JSONResponse(
-            status_code=401,
-            content={"error": "Access Token이 없습니다."},
+            status_code=502,
+            content={"error": "키움 Access Token을 발급하지 못했습니다."},
         )
 
     items = []
@@ -829,7 +829,7 @@ PRICE_CACHE_TTL = 300  # 5분
 
 async def _fetch_current_price(client: httpx.AsyncClient, code: str) -> int:
     """
-    키움 ka10001 로 단일 종목 현재가를 조회한다. 5분 메모리 캐시 사용.
+    나무증권 REST API 로 단일 종목 현재가를 조회한다. 5분 메모리 캐시 사용.
     실패 시 0 을 반환한다.
     """
     now = time.time()
@@ -837,38 +837,14 @@ async def _fetch_current_price(client: httpx.AsyncClient, code: str) -> int:
     if cached and (now - cached[1]) < PRICE_CACHE_TTL:
         return cached[0]
 
-    access_token = await get_access_token()
-    if not access_token:
-        return 0
-
-    headers = {
-        "Content-Type": "application/json;charset=UTF-8",
-        "Authorization": f"Bearer {access_token}",
-        "api-id": "ka10001",
-    }
     try:
-        res = await client.post(
-            f"{KIWOOM_HOST}/api/dostk/stkinfo",
-            headers=headers,
-            json={"stk_cd": code},
-        )
-        data = res.json()
-        # 토큰 만료 시 1회 재발급 후 재시도
-        if data.get("return_code") in (8005, 8003, 3):
-            token = await fetch_access_token()
-            headers["Authorization"] = f"Bearer {token}"
-            res = await client.post(
-                f"{KIWOOM_HOST}/api/dostk/stkinfo",
-                headers=headers,
-                json={"stk_cd": code},
-            )
-            data = res.json()
+        import namu_service
 
-        cur_prc = abs(int(data.get("cur_prc", "0") or "0"))
+        cur_prc = await asyncio.to_thread(namu_service.fetch_current_price, code)
         _price_cache[code] = (cur_prc, now)
         return cur_prc
-    except Exception as e:
-        logger.error(f"현재가 조회 실패({code}): {e}")
+    except (HTTPException, ValueError, TypeError) as error:
+        logger.error("나무증권 현재가 조회 실패(%s): %s", code, str(error))
         return 0
 
 
@@ -878,7 +854,7 @@ PRICE_CODE_RE = re.compile(r"^[A-Z0-9]{6}$")
 
 @app.post("/api/prices")
 async def get_prices(payload: PriceQueryInput):
-    """종목 현재가 일괄 조회 (키움 ka10001, 5분 캐시). 보유종목 리스트의 현재가 지연 로딩용. 실패 종목은 null."""
+    """종목 현재가 일괄 조회 (나무증권, 5분 캐시). 보유종목 리스트의 현재가 지연 로딩용. 실패 종목은 null."""
     codes = list(dict.fromkeys(c.strip().upper() for c in payload.codes))
     if not codes or len(codes) > PRICE_QUERY_MAX or not all(PRICE_CODE_RE.match(c) for c in codes):
         raise HTTPException(status_code=400, detail=f"종목코드는 6자리로 1~{PRICE_QUERY_MAX}개까지 조회할 수 있습니다.")
@@ -1411,6 +1387,377 @@ async def trigger_snapshot():
     """관리/테스트용 즉시 스냅샷 기록"""
     await record_daily_snapshot()
     return {"success": True}
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 120선 추세 스크리너 (보유 + 관심종목 일봉 120선 & 30분봉 120선 상회)
+# ══════════════════════════════════════════════════════════════════════
+
+MA120_PERIOD = 120
+MA120_CACHE_TTL = 300  # 5분
+_ma120_cache: dict = {"data": None, "timestamp": 0.0}
+_ma120_lock = asyncio.Lock()
+_BROKER_ORDER = ("namuh", "toss", "mirae")
+
+
+def _parse_kiwoom_price(raw) -> Optional[int]:
+    if raw is None:
+        return None
+    text = str(raw).replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        val = abs(int(float(text)))
+    except (ValueError, TypeError):
+        return None
+    return val if val > 0 else None
+
+
+def _compute_ma_from_bars(bars: list, time_field: str, period: int = MA120_PERIOD) -> Optional[dict]:
+    """키움 차트 봉 리스트에서 최신 종가·period 이동평균을 계산. 데이터 부족 시 None."""
+    if not isinstance(bars, list) or len(bars) < period:
+        return None
+    parsed = []
+    for row in bars:
+        if not isinstance(row, dict):
+            continue
+        price = _parse_kiwoom_price(row.get("cur_prc"))
+        ts = str(row.get(time_field) or "").strip()
+        if price is None or not ts:
+            continue
+        parsed.append((ts, price))
+    if len(parsed) < period:
+        return None
+    parsed.sort(key=lambda x: x[0], reverse=True)
+    latest_ts, latest_price = parsed[0]
+    window = [p for _, p in parsed[:period]]
+    ma = sum(window) / period
+    if ma <= 0:
+        return None
+    gap_pct = round((latest_price - ma) / ma * 100, 2)
+    return {
+        "latest_ts": latest_ts,
+        "latest_price": latest_price,
+        "ma": round(ma),
+        "ma_exact": ma,
+        "gap_pct": gap_pct,
+    }
+
+
+def evaluate_above_ma120(daily_bars: list, min30_bars: list, period: int = MA120_PERIOD) -> dict:
+    """일봉·30분봉 각각 period 이동평균 상회 여부를 평가한다 (순수 함수)."""
+    daily = _compute_ma_from_bars(daily_bars, "dt", period)
+    min30 = _compute_ma_from_bars(min30_bars, "cntr_tm", period)
+    if daily is None or min30 is None:
+        return {"status": "insufficient"}
+    above_1d = daily["latest_price"] > daily["ma_exact"]
+    above_30m = min30["latest_price"] > min30["ma_exact"]
+    return {
+        "status": "ok",
+        "matched": above_1d and above_30m,
+        "cur_prc": min30["latest_price"] or daily["latest_price"],
+        "ma120_1d": daily["ma"],
+        "gap_1d_pct": daily["gap_pct"],
+        "ma120_30m": min30["ma"],
+        "gap_30m_pct": min30["gap_pct"],
+        "daily_dt": daily["latest_ts"],
+        "minute30_tm": min30["latest_ts"],
+    }
+
+
+def evaluate_below_30m_ma120(daily_bars: list, min30_bars: list, period: int = MA120_PERIOD) -> dict:
+    """보유종목용: 30분봉 기준 period 이동평균 하회 여부를 평가한다 (순수 함수)."""
+    min30 = _compute_ma_from_bars(min30_bars, "cntr_tm", period)
+    if min30 is None:
+        return {"status": "insufficient"}
+    daily = _compute_ma_from_bars(daily_bars, "dt", period)
+    below_30m = min30["latest_price"] < min30["ma_exact"]
+    return {
+        "status": "ok",
+        "below_30m": below_30m,
+        "cur_prc": min30["latest_price"],
+        "ma120_1d": daily["ma"] if daily else None,
+        "gap_1d_pct": daily["gap_pct"] if daily else None,
+        "ma120_30m": min30["ma"],
+        "gap_30m_pct": min30["gap_pct"],
+        "daily_dt": daily["latest_ts"] if daily else None,
+        "minute30_tm": min30["latest_ts"],
+    }
+
+
+def collect_db_candidates(conn: sqlite3.Connection) -> list[dict]:
+    """holdings + watchlist 에서 중복 제거된 6자리 국내종목 후보 목록을 수집."""
+    by_code: dict[str, dict] = {}
+
+    holding_rows = conn.execute(
+        "SELECT broker, stock_code, stock_name FROM holdings ORDER BY id ASC"
+    ).fetchall()
+    for r in holding_rows:
+        code = str(r["stock_code"] or "").strip().upper()
+        name = str(r["stock_name"] or "").strip()
+        broker = str(r["broker"] or "").strip()
+        if not PRICE_CODE_RE.match(code):
+            continue
+        entry = by_code.setdefault(code, {
+            "stock_code": code,
+            "stock_name": name or code,
+            "brokers": [],
+            "is_holding": False,
+            "is_watchlist": False,
+        })
+        if name and entry["stock_name"] == code:
+            entry["stock_name"] = name
+        if broker and broker not in entry["brokers"]:
+            entry["brokers"].append(broker)
+        entry["is_holding"] = True
+
+    watch_rows = conn.execute(
+        "SELECT stock_code, stock_name FROM watchlist ORDER BY added_at DESC"
+    ).fetchall()
+    for r in watch_rows:
+        code = str(r["stock_code"] or "").strip().upper()
+        name = str(r["stock_name"] or "").strip()
+        if not PRICE_CODE_RE.match(code):
+            continue
+        entry = by_code.setdefault(code, {
+            "stock_code": code,
+            "stock_name": name or code,
+            "brokers": [],
+            "is_holding": False,
+            "is_watchlist": False,
+        })
+        if name and entry["stock_name"] == code:
+            entry["stock_name"] = name
+        entry["is_watchlist"] = True
+
+    result = []
+    for entry in by_code.values():
+        brokers_sorted = sorted(
+            entry["brokers"],
+            key=lambda b: _BROKER_ORDER.index(b) if b in _BROKER_ORDER else 99,
+        )
+        sources = list(brokers_sorted)
+        if entry["is_watchlist"]:
+            sources.append("watchlist")
+        entry["brokers"] = brokers_sorted
+        entry["sources"] = sources
+        result.append(entry)
+    return result
+
+
+async def _fetch_kiwoom_chart_bars(
+    client: httpx.AsyncClient,
+    headers: dict,
+    api_id: str,
+    body: dict,
+    list_key: str,
+    min_bars: int = MA120_PERIOD,
+    max_pages: int = 3,
+) -> list:
+    """키움 차트 TR(ka10081/ka10080)을 조회하고 필요 시 연속조회로 min_bars 이상 수집."""
+    collected: list = []
+    req_headers = {**headers, "api-id": api_id}
+    cont_yn = ""
+    next_key = ""
+
+    for page in range(max_pages):
+        page_headers = dict(req_headers)
+        if cont_yn == "Y" and next_key:
+            page_headers["cont-yn"] = "Y"
+            page_headers["next-key"] = next_key
+
+        data = None
+        res_headers = {}
+        for attempt in range(3):
+            res = await client.post(
+                f"{KIWOOM_HOST}/api/dostk/chart",
+                headers=page_headers,
+                json=body,
+            )
+            if res.status_code == 429 and attempt < 2:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
+            res.raise_for_status()
+            data = res.json()
+            res_headers = res.headers
+            if data.get("return_code") in (8005, 8003, 3) and attempt == 0:
+                token = await fetch_access_token()
+                if not token:
+                    break
+                headers["Authorization"] = f"Bearer {token}"
+                req_headers["Authorization"] = f"Bearer {token}"
+                page_headers["Authorization"] = f"Bearer {token}"
+                continue
+            break
+
+        if not isinstance(data, dict) or data.get("return_code", 0) != 0:
+            raise RuntimeError(f"Kiwoom chart error ({api_id}): {data}")
+
+        rows = data.get(list_key)
+        if isinstance(rows, list):
+            collected.extend(rows)
+
+        cont_yn = str(res_headers.get("cont-yn") or "").strip().upper()
+        next_key = str(res_headers.get("next-key") or "").strip()
+        if len(collected) >= min_bars or cont_yn != "Y" or not next_key:
+            break
+        await asyncio.sleep(0.22)
+
+    return collected
+
+
+@app.get("/api/screener/above-ma120")
+async def get_above_ma120_stocks(response: Response, refresh: bool = False):
+    """DB(보유+관심종목) 중 일봉·30분봉 120선 상회 종목과 보유종목 중 30분봉 120선 하회 종목을 함께 조회."""
+    response.headers["Cache-Control"] = "no-store"
+
+    now = time.time()
+    if not refresh and _ma120_cache["data"] and (now - _ma120_cache["timestamp"]) < MA120_CACHE_TTL:
+        return {**_ma120_cache["data"], "cached": True}
+
+    async with _ma120_lock:
+        now = time.time()
+        if not refresh and _ma120_cache["data"] and (now - _ma120_cache["timestamp"]) < MA120_CACHE_TTL:
+            return {**_ma120_cache["data"], "cached": True}
+
+        with get_db() as conn:
+            candidates = collect_db_candidates(conn)
+
+        holding_candidates = sum(1 for c in candidates if c["is_holding"])
+
+        if not candidates:
+            payload = {
+                "scanned_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+                "total_candidates": 0,
+                "evaluated_count": 0,
+                "insufficient_count": 0,
+                "error_count": 0,
+                "items": [],
+                "holding_candidates": 0,
+                "holding_evaluated_count": 0,
+                "holding_insufficient_count": 0,
+                "holdings_below_30m": [],
+            }
+            _ma120_cache["data"] = payload
+            _ma120_cache["timestamp"] = time.time()
+            return {**payload, "cached": False}
+
+        access_token = await get_access_token()
+        if not access_token:
+            raise HTTPException(status_code=502, detail="키움 Access Token을 발급하지 못했습니다.")
+
+        headers = {
+            "Content-Type": "application/json;charset=UTF-8",
+            "Authorization": f"Bearer {access_token}",
+        }
+        today_str = datetime.now(KST).strftime("%Y%m%d")
+
+        matched_items = []
+        holdings_below_30m = []
+        insufficient_count = 0
+        error_count = 0
+        evaluated_count = 0
+        holding_evaluated_count = 0
+        holding_insufficient_count = 0
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            for cand in candidates:
+                code = cand["stock_code"]
+                is_holding = cand["is_holding"]
+                try:
+                    # 1단계: 일봉(ka10081) 확인
+                    daily_bars = await _fetch_kiwoom_chart_bars(
+                        client,
+                        headers,
+                        "ka10081",
+                        {"stk_cd": code, "base_dt": today_str, "upd_stkpc_tp": "1"},
+                        "stk_dt_pole_chart_qry",
+                        min_bars=MA120_PERIOD,
+                        max_pages=2,
+                    )
+                    daily = _compute_ma_from_bars(daily_bars, "dt", MA120_PERIOD)
+
+                    # 비보유(관심전용) 종목이 일봉 120선 미만/미달이면 30분봉 조회 생략
+                    if not is_holding:
+                        if daily is None:
+                            insufficient_count += 1
+                            await asyncio.sleep(0.22)
+                            continue
+                        if daily["latest_price"] <= daily["ma_exact"]:
+                            evaluated_count += 1
+                            await asyncio.sleep(0.22)
+                            continue
+
+                    await asyncio.sleep(0.22)
+
+                    # 2단계: 30분봉(ka10080) 확인
+                    min30_bars = await _fetch_kiwoom_chart_bars(
+                        client,
+                        headers,
+                        "ka10080",
+                        {"stk_cd": code, "tic_scope": "30", "upd_stkpc_tp": "1"},
+                        "stk_min_pole_chart_qry",
+                        min_bars=MA120_PERIOD,
+                        max_pages=3,
+                    )
+
+                    if is_holding:
+                        below_eval = evaluate_below_30m_ma120(daily_bars, min30_bars, MA120_PERIOD)
+                        if below_eval["status"] != "ok":
+                            holding_insufficient_count += 1
+                        else:
+                            holding_evaluated_count += 1
+                            if below_eval["below_30m"]:
+                                holdings_below_30m.append({
+                                    **cand,
+                                    "cur_prc": below_eval["cur_prc"],
+                                    "ma120_1d": below_eval["ma120_1d"],
+                                    "gap_1d_pct": below_eval["gap_1d_pct"],
+                                    "ma120_30m": below_eval["ma120_30m"],
+                                    "gap_30m_pct": below_eval["gap_30m_pct"],
+                                    "daily_dt": below_eval["daily_dt"],
+                                    "minute30_tm": below_eval["minute30_tm"],
+                                })
+
+                    evaluated = evaluate_above_ma120(daily_bars, min30_bars, MA120_PERIOD)
+                    if evaluated["status"] != "ok":
+                        insufficient_count += 1
+                    else:
+                        evaluated_count += 1
+                        if evaluated["matched"]:
+                            matched_items.append({
+                                **cand,
+                                "cur_prc": evaluated["cur_prc"],
+                                "ma120_1d": evaluated["ma120_1d"],
+                                "gap_1d_pct": evaluated["gap_1d_pct"],
+                                "ma120_30m": evaluated["ma120_30m"],
+                                "gap_30m_pct": evaluated["gap_30m_pct"],
+                                "daily_dt": evaluated["daily_dt"],
+                                "minute30_tm": evaluated["minute30_tm"],
+                            })
+                except Exception as e:
+                    logger.warning(f"120선 스크리너 조회 실패({code}): {e}")
+                    error_count += 1
+
+                await asyncio.sleep(0.22)
+
+        matched_items.sort(key=lambda x: x["gap_1d_pct"], reverse=True)
+        holdings_below_30m.sort(key=lambda x: x["gap_30m_pct"])
+        payload = {
+            "scanned_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+            "total_candidates": len(candidates),
+            "evaluated_count": evaluated_count,
+            "insufficient_count": insufficient_count,
+            "error_count": error_count,
+            "items": matched_items,
+            "holding_candidates": holding_candidates,
+            "holding_evaluated_count": holding_evaluated_count,
+            "holding_insufficient_count": holding_insufficient_count,
+            "holdings_below_30m": holdings_below_30m,
+        }
+        _ma120_cache["data"] = payload
+        _ma120_cache["timestamp"] = time.time()
+        return {**payload, "cached": False}
 
 
 # ── 장 마감 후 스냅샷 스케줄러 (평일 15:40 KST) ─────────────────────────

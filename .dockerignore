@@ -7,3 +7,4 @@ frontend/dist
 data
 log
 *.log
+namu_token_history.json

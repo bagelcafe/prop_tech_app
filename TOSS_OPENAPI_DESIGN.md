@@ -88,8 +88,9 @@ OAuth2 **client_credentials** 방식.
 
 - `fetchTossHoldings()`: `no-store`로 호출하며, 진행 중인 요청을 `pendingTossHoldings`로 공유해 **중복 호출을 합친다** (완료 시 해제).
 - `fetchTossStock(symbol)`: 종목 정보·현재가 조회.
-- 타입: `TossHolding`, `TossHoldingsData`, `TossStockData`.
-- 사용 컴포넌트: `BrokerSummaryCards`, `HoldingsTable`, `AppShell`, `App.tsx` (토스 카드/보유 테이블에 반영).
+- `fetchTossCandles(symbol, interval)`: 봉 데이터(`1d`/`1w`/`1M`/`30m`) 조회.
+- 타입: `TossHolding`, `TossHoldingsData`, `TossStockData`, `TossCandle`, `CandleInterval`.
+- 사용 컴포넌트: `TossPage` + `KiwoomChart`(캔들스틱·MA5/20/120·거래량·봉 단위 선택), `RealtimePrice`, `WatchStopList`, `BrokerSummaryCards`, `HoldingsTable`, `AppShell`, `App.tsx`.
 
 ## 5. 사용 예정/가능 API (toss_api.json 기준)
 
@@ -115,3 +116,10 @@ OAuth2 **client_credentials** 방식.
 
 - `python -m unittest test_toss_service` — 토큰 공유/재발급, 계좌별 보유 조회, 계좌번호 비노출, 계좌 없음, KRW 전용 시 환율 생략, 잘못된 환율·보유 데이터 거부.
 - `python test_toss_api.py` — 실제 토스 서버 대상 수동 점검 (자격 증명·허용 IP 필요).
+
+## 8. 거래대금 상위 실시간 추출 가능성
+
+- 저장소의 공식 OpenAPI 명세 `toss_api.json` 기준 `GET /api/v1/rankings?type=MARKET_TRADING_AMOUNT&marketCountry=KR&duration=realtime&count=100`으로 국내 시장 전체 거래대금 상위 최대 100개를 조회할 수 있다. 토스증권 체결분만 원하면 `TOSS_SECURITIES_TRADING_AMOUNT`를 사용한다. 계좌 지정은 필요 없지만 액세스 토큰은 필요하다.
+- 응답은 `rankedAt`과 순위별 `symbol`, `price`, `tradingVolume`, `tradingAmount`를 제공한다. 금액·수량은 십진 문자열이다. 종목명은 이 응답에 없으므로 필요하면 종목 정보 API로 별도 조회한다. 종목 시세 조회 실패 시 요청 건수보다 적을 수 있고, 집계가 없으면 목록이 비고 `rankedAt`은 null이다.
+- `realtime`과 `1d`는 별도 기간이며, 명세만으로 `realtime`의 정확한 집계 시작 시각, 휴장·장전·장후 당일 여부 및 갱신 주기는 확인할 수 없다. 따라서 `rankedAt` 표시와 실제 장중 검증 없이 반드시 **오늘 누적**이라고 단정하지 않는다.
+- 랭킹은 REST 조회이므로 주기적 재조회가 필요하며 `RANKING` rate limit 응답 헤더를 확인해야 한다. 기존 웹소켓은 종목별 체결 구독이며 시장 전체 랭킹 실시간 스트림으로 구현돼 있지 않다. 명세 분석만 수행했고 실 API 호출이나 랭킹 기능 구현은 하지 않았다.

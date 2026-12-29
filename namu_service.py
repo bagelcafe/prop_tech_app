@@ -2,9 +2,11 @@
 
 조회 전용이며 주문 API는 사용하지 않는다. 설계: NAMU_OPENAPI_DESIGN.md
 """
+import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from typing import Optional
@@ -36,6 +38,7 @@ INVALID_TOKEN_CODE = "IGW40043"
 BALANCE_INPUT = {"bnc_bse_cd": "1", "ltg_aot_dit_cd": "9", "aet_bse": "2", "qut_dit_cd": "UNT", "aly_qut_cd": "2"}
 
 _token_lock = threading.Lock()
+_history_lock = threading.Lock()
 _token = None
 _token_expires_at = 0.0
 _call_lock = threading.Lock()
@@ -47,6 +50,48 @@ _last_synced_at = 0.0
 
 def _env(name):
     return os.getenv(name, "").strip().strip("\"'")
+
+
+def _history_path():
+    return os.path.join(holdings_sync.DATA_DIR, "namu_token_history.json")
+
+
+def _read_token_history():
+    try:
+        with open(_history_path(), encoding="utf-8") as file:
+            history = json.load(file)
+    except FileNotFoundError:
+        return []
+    if not isinstance(history, list) or not all(
+        isinstance(item, dict)
+        and isinstance(item.get("issued_at"), str)
+        and item.get("reason") in ("initial", "expired", "invalidated")
+        and item.get("ip") is None
+        and (set(item) == {"issued_at", "reason", "ip"} or (
+            set(item) == {"issued_at", "reason", "ip", "origin"}
+            and item["origin"] == "127.0.0.1"
+        ))
+        for item in history
+    ):
+        raise ValueError("Invalid token history")
+    return history
+
+
+def _record_token_history(reason):
+    with _history_lock:
+        history = _read_token_history()
+        history.append({"issued_at": holdings_sync.now_text(), "reason": reason, "ip": None, "origin": "127.0.0.1"})
+        path = _history_path()
+        fd, temporary = tempfile.mkstemp(prefix=".namu_token_history-", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
 
 def get_token(previous_token=None):
@@ -72,8 +117,14 @@ def get_token(previous_token=None):
             expires_in = int(data.get("expires_in", 0))
             if not token or expires_in <= 0:
                 raise ValueError("Invalid token response")
+            reason = "invalidated" if previous_token else ("expired" if _token else "initial")
             _token = token
             _token_expires_at = time.monotonic() + max(0, expires_in - 60)
+            try:
+                _record_token_history(reason)
+            except (OSError, ValueError, TypeError):
+                logger.exception("나무증권 토큰 발급 이력 저장 실패")
+                raise HTTPException(status_code=500, detail="나무증권 토큰은 발급됐지만 이력을 저장하지 못했습니다.") from None
             return _token
         except (requests.RequestException, ValueError, TypeError, AttributeError):
             raise HTTPException(status_code=502, detail="나무증권 인증 서버에 연결할 수 없습니다.") from None
@@ -134,20 +185,47 @@ def call_namu(path, body, extra_headers=None):
 
 
 def aggregate_items(rows):
-    """잔고유형(현금/융자)별 행을 종목코드 기준으로 합산한다. 수량 0 행은 제외. 형식 오류 시 ValueError."""
+    """잔고유형(현금/융자)별 행을 종목코드 기준으로 합산한다. 수량 0 행은 제외. 형식 오류 시 ValueError.
+
+    잔고수량 0 행은 종목코드·종목명이 빈 채로 올 수 있어(실측: 미결제수량만 남은 행) 코드·이름 검증 전에 건너뛴다.
+    """
     positions = []
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("Invalid item")
+        qty = to_decimal(row.get("rsdl_qty"))
+        if qty == 0:
+            continue
         code = str(row.get("iem_cd", "")).strip()
         if len(code) == 7 and code[0].isalpha():
             code = code[1:]  # ETN 등 Q580039 → 580039 (키움 normalize_stock_code와 동일 규칙)
         name = str(row.get("iem_nm", "")).strip()
-        qty, price = to_decimal(row.get("rsdl_qty")), to_decimal(row.get("phs_pr"))
+        price = to_decimal(row.get("phs_pr"))
         if not CODE_RE.match(code) or not name or price < 0:
             raise ValueError("Invalid item")
         positions.append((code, name, qty, qty * price))
     return merge_positions(positions)
+
+
+def fetch_current_price(stock_code):
+    """국내 상장 종목의 현재가를 조회해 정수 원 단위로 반환한다."""
+    code = str(stock_code).strip().upper()
+    if not CODE_RE.match(code):
+        raise ValueError("Invalid stock code")
+    data, _ = call_namu(
+        "/krstock/quote/v1/currentPrice",
+        {"Input_0": {"iem_cd": code, "market_cd": "KRX"}},
+    )
+    output = data.get("Output_0")
+    if not isinstance(output, dict):
+        raise HTTPException(status_code=502, detail="나무증권 현재가 응답 형식이 올바르지 않습니다.")
+    try:
+        price = to_decimal(output.get("stck_prpr"))
+    except ValueError:
+        raise HTTPException(status_code=502, detail="나무증권 현재가 응답 형식이 올바르지 않습니다.") from None
+    if price <= 0 or price != price.to_integral_value():
+        raise HTTPException(status_code=502, detail="나무증권 현재가 응답 형식이 올바르지 않습니다.")
+    return int(price)
 
 
 def fetch_balance(account_no):
@@ -211,3 +289,14 @@ def get_status(response: Response):
     response.headers["Cache-Control"] = "no-store"
     configured = bool(_env("NAMU_APP_KEY") and _env("NAMU_APP_SECRET") and ACCOUNT_RE.match(_env("NAMU_Account_ID")))
     return {"configured": configured, "state": get_sync_state()}
+
+
+@router.get("/token-history")
+def get_token_history(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with _history_lock:
+            return {"items": list(reversed(_read_token_history()))}
+    except (OSError, ValueError, TypeError):
+        logger.exception("나무증권 토큰 발급 이력 조회 실패")
+        raise HTTPException(status_code=500, detail="나무증권 토큰 발급 이력을 읽을 수 없습니다.") from None

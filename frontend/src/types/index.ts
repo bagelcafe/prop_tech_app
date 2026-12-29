@@ -219,3 +219,34 @@ export interface HoldingInput {
   quantity: number
   avg_buy_price: number
 }
+
+// ── 120선 추세 스크리너 types ────────────────────────────────────────────────
+export interface Ma120ScreenerItem {
+  stock_code: string
+  stock_name: string
+  sources: string[]
+  is_holding: boolean
+  is_watchlist: boolean
+  brokers: BrokerKey[]
+  cur_prc: number
+  ma120_1d: number | null
+  gap_1d_pct: number | null
+  ma120_30m: number
+  gap_30m_pct: number
+  daily_dt: string | null
+  minute30_tm: string
+}
+
+export interface Ma120ScreenerResponse {
+  scanned_at: string
+  cached: boolean
+  total_candidates: number
+  evaluated_count: number
+  insufficient_count: number
+  error_count: number
+  items: Ma120ScreenerItem[]
+  holding_candidates: number
+  holding_evaluated_count: number
+  holding_insufficient_count: number
+  holdings_below_30m: Ma120ScreenerItem[]
+}

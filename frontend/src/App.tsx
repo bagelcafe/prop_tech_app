@@ -8,6 +8,7 @@ import ConditionSearchPage from './pages/ConditionSearchPage'
 import StatsPage from './pages/StatsPage'
 import AssetsPage from './pages/AssetsPage'
 import OverseasAssetsPage from './pages/OverseasAssetsPage'
+import NamuTokenHistoryPage from './pages/NamuTokenHistoryPage'
 import { RequireAuth } from './auth'
 
 export default function App() {
@@ -19,6 +20,7 @@ export default function App() {
           <Route path="/kiwoom" element={<RequireAuth><KiwoomPage /></RequireAuth>} />
           <Route path="/kiwoom/conditions" element={<RequireAuth><ConditionSearchPage /></RequireAuth>} />
           <Route path="/toss" element={<RequireAuth><TossPage /></RequireAuth>} />
+          <Route path="/namu/token-history" element={<RequireAuth><NamuTokenHistoryPage /></RequireAuth>} />
           <Route path="/assets" element={<RequireAuth><AssetsPage /></RequireAuth>} />
           <Route path="/assets/overseas" element={<RequireAuth><OverseasAssetsPage /></RequireAuth>} />
           <Route path="/stats" element={<RequireAuth><StatsPage /></RequireAuth>} />
